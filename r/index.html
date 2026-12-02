@@ -67,7 +67,21 @@
 
   // Link format: /r/#<ASIN>/<name-with-hyphens>. Everything after # stays in
   // the browser; it is never sent to the server.
-  var parts = decodeURIComponent(location.hash.replace(/^#/, '')).split('/');
+  // Since 12/2026 the app sends go.ibought.online/r/<ASIN>/<name>/<imageId>
+  // [#<shareKey>] instead: the path lets Messages show the product photo
+  // (served by ibought-app/share-server with this same page). Both work.
+  var hash = location.hash.replace(/^#/, '');
+  var inPath = location.pathname.match(/^\/r\/([A-Za-z0-9]{10}(?:\/[^/]*){0,2})\/?$/);
+  var parts;
+  try {
+    parts = inPath ? inPath[1].split('/').map(decodeURIComponent) : decodeURIComponent(hash).split('/');
+  } catch (e) {
+    parts = [];
+  }
+  if (inPath) {
+    while (parts.length < 3) parts.push('');
+    parts[3] = hash;
+  }
   var asin = (parts[0] || '').toUpperCase();
   var name = (parts[1] || '').replace(/-/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
   // Optional third part: Amazon's image id. Only that id is accepted, so a
