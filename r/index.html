@@ -27,12 +27,30 @@
 <main>
   <div class="wrap narrow">
     <div class="rec" id="rec" hidden>
-      <span class="tag">Recommended by a friend</span>
+      <span class="tag" id="tag">Recommended by a friend</span>
       <img class="shot" id="shot" alt="" hidden>
       <h1 id="name"></h1>
-      <p class="lead">They bought this themselves and think you would like it.</p>
+      <p class="lead" id="lead">They bought this themselves and think you would like it.</p>
+      <p class="haves" id="haves" hidden></p>
       <a class="cta" id="go" rel="nofollow sponsored noopener">View on Amazon</a>
       <p class="fine" id="disclosure" hidden>As an Amazon Associate I earn from qualifying purchases.</p>
+
+      <div class="react" id="react" hidden>
+        <p id="react-q">Already have one?</p>
+        <div class="react-row">
+          <button class="react-btn" id="react-good" type="button" hidden>👍 Good pick</button>
+          <button class="react-btn" id="react-have" type="button">🙌 I have one too</button>
+        </div>
+      </div>
+      <div class="react-done" id="react-done" hidden>
+        <p class="big" id="react-thanks">Thanks!</p>
+        <form class="react-name" id="react-name" hidden>
+          <input id="react-name-input" maxlength="20" autocomplete="given-name" placeholder="Your first name (optional)" aria-label="Your first name">
+          <button type="submit">Send</button>
+        </form>
+        <p class="fine" id="react-name-sent" hidden></p>
+        <a class="cta dark react-back" href="https://apps.apple.com/app/id6837750229" id="react-back">Recommend yours back. Get iBought free</a>
+      </div>
     </div>
 
     <div class="rec" id="missing" hidden>
@@ -101,6 +119,18 @@
   // opened this, once per browser per item. Sent: the key, the product id and
   // the time. Nothing about the visitor. See firestore.rules (opens).
   var shareKey = parts[3] || '';
+  var hasKey = /^[a-z0-9]{10}$/.test(shareKey);
+  // The sharer's first name, from ?by= (set in the app; same rule as
+  // cleanFirstName in ibought-app/utils/amazon.ts and share-server).
+  var by = '';
+  try { by = (new URLSearchParams(location.search).get('by') || '').replace(/[^A-Za-z .'-]/g, '').replace(/\s+/g, ' ').trim(); } catch (e) {}
+  if (by.length > 20) by = by.split(' ')[0].slice(0, 20);
+  if (!/^[A-Za-z][A-Za-z .'-]{0,19}$/.test(by)) by = '';
+  if (by) {
+    document.getElementById('tag').textContent = 'Recommended by ' + by;
+    document.getElementById('lead').textContent = by + ' bought this and thinks you would like it.';
+  }
+  var who = by || 'your friend';
   if (/^[a-z0-9]{10}$/.test(shareKey)) {
     // The sharer's key doubles as their invite code (see /i/). Remember it
     // for an account created in this browser, unless an invite is already set.
@@ -160,7 +190,93 @@
     shot.src = 'https://m.media-amazon.com/images/I/' + imageId + '._SL500_.jpg';
     shot.hidden = false;
   }
-  if (name) document.title = name + ' · recommended on iBought';
+  if (name) document.title = name + (by ? ' · recommended by ' + by : ' · recommended on iBought');
+
+  // Reactions. "Good pick" goes to the sharer only, so it needs their key.
+  // "I have one too" also adds to the public, anonymous count (haves).
+  // One of each per browser per item. See firestore.rules (reactions, haves).
+  var FS = 'https://firestore.googleapis.com/v1/projects/ibought-14838/databases/(default)/documents';
+  var API = 'key=AIzaSyBrhS6xJ-B5u4W5fXgvn3fGMLjeRI4Huro';
+  function newId() {
+    var c = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789', out = '';
+    var r = new Uint8Array(20);
+    (window.crypto || window.msCrypto).getRandomValues(r);
+    for (var i = 0; i < 20; i++) out += c[r[i] % c.length];
+    return out;
+  }
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+  function showHaves(n) {
+    var el = document.getElementById('haves');
+    if (n > 0) { el.textContent = '🙌 ' + n + (n === 1 ? ' person on iBought has' : ' people on iBought have') + ' this too'; el.hidden = false; }
+  }
+  fetch(FS + ':runAggregationQuery?' + API, {
+    method: 'POST', headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ structuredAggregationQuery: {
+      aggregations: [{ alias: 'n', count: {} }],
+      structuredQuery: { from: [{ collectionId: 'haves' }], where: { fieldFilter: { field: { fieldPath: 'asin' }, op: 'EQUAL', value: { stringValue: asin } } } }
+    } })
+  }).then(function (r) { return r.json(); }).then(function (j) {
+    var v = j && j[0] && j[0].result && j[0].result.aggregateFields && j[0].result.aggregateFields.n;
+    showHaves(v ? Number(v.integerValue) : 0);
+  }).catch(function () {});
+
+  var reactKey = 'ib-react-' + (shareKey || '-') + '-' + asin;
+  var doneKind = store(reactKey);
+  var reactionDoc = null;
+  function done(kind) {
+    document.getElementById('react').hidden = true;
+    var box = document.getElementById('react-done');
+    document.getElementById('react-thanks').textContent = kind === 'good'
+      ? (hasKey ? 'Thanks! We told ' + who + ' you think it’s a good pick.' : 'Thanks!')
+      : (hasKey ? 'Nice! We told ' + who + ' you have one too.' : 'Nice! You’re counted.');
+    document.getElementById('react-back').textContent = 'Recommend yours back. Get iBought free';
+    document.getElementById('react-name').hidden = !(hasKey && reactionDoc);
+    document.getElementById('react-name-input').placeholder = 'Add your first name for ' + who + ' (optional)';
+    box.hidden = false;
+  }
+  function react(kind) {
+    if (store(reactKey)) return;
+    store(reactKey, kind);
+    var at = new Date().toISOString();
+    if (kind === 'have') {
+      fetch(FS + '/haves?' + API, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { asin: { stringValue: asin }, at: { timestampValue: at } } }) }).catch(function () {});
+      var el = document.getElementById('haves');
+      var m = el.hidden ? 0 : Number((el.textContent.match(/\d+/) || ['0'])[0]);
+      showHaves(m + 1);
+    }
+    if (hasKey) {
+      reactionDoc = newId();
+      fetch(FS + '/reactions?documentId=' + reactionDoc + '&' + API, { method: 'POST', headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields: { k: { stringValue: shareKey }, asin: { stringValue: asin }, kind: { stringValue: kind }, at: { timestampValue: at } } }) })
+        .catch(function () {});
+    }
+    done(kind);
+  }
+  if (doneKind) {
+    done(doneKind);
+  } else {
+    if (hasKey) {
+      document.getElementById('react-good').hidden = false;
+      document.getElementById('react-q').textContent = 'Tell ' + who + ' what you think';
+    }
+    document.getElementById('react').hidden = false;
+    document.getElementById('react-good').addEventListener('click', function () { react('good'); });
+    document.getElementById('react-have').addEventListener('click', function () { react('have'); });
+  }
+  document.getElementById('react-name').addEventListener('submit', function (e) {
+    e.preventDefault();
+    var n = document.getElementById('react-name-input').value.replace(/[^A-Za-z .'-]/g, '').replace(/\s+/g, ' ').trim().split(' ')[0].slice(0, 20);
+    if (!/^[A-Za-z][A-Za-z.'-]{0,19}$/.test(n) || !reactionDoc) return;
+    fetch(FS + '/reactions/' + reactionDoc + '?updateMask.fieldPaths=n&currentDocument.exists=true&' + API, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ fields: { n: { stringValue: n } } })
+    }).catch(function () {});
+    document.getElementById('react-name').hidden = true;
+    var sent = document.getElementById('react-name-sent');
+    sent.textContent = 'Sent as ' + n + '.';
+    sent.hidden = false;
+  });
   document.getElementById('rec').hidden = false;
 })();
 </script>

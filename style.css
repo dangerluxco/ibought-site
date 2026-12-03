@@ -122,3 +122,25 @@ article .date { color: var(--dim); font-size: 15px; margin-top: 0; }
   .steps { grid-template-columns: 1fr; }
   nav a { margin-left: 14px; }
 }
+
+/* Friend reactions on a recommendation (r/index.html). */
+.haves { font-size: 15px; font-weight: 700; color: var(--ink); margin: -12px 0 18px; }
+.haves[hidden], .react[hidden], .react-done[hidden], .react-name[hidden] { display: none; }
+.react { margin: 22px 0 0; padding-top: 18px; border-top: 1px solid var(--line); text-align: center; }
+.react p { margin: 0 0 12px; font-weight: 700; }
+.react-row { display: flex; gap: 10px; }
+.react-btn {
+  flex: 1; font: inherit; font-weight: 800; font-size: 16px; padding: 14px 10px; border-radius: 14px;
+  border: 2px solid var(--line); background: #fff; color: var(--ink); cursor: pointer;
+}
+.react-btn:hover { border-color: var(--coral); }
+.react-done { margin: 22px 0 0; padding-top: 18px; border-top: 1px solid var(--line); text-align: center; }
+.react-done .big { font-size: 18px; font-weight: 800; margin: 0 0 6px; }
+.react-name { display: flex; gap: 8px; margin: 12px 0 0; }
+.react-name input {
+  flex: 1; min-width: 0; font: inherit; font-size: 16px; padding: 12px 14px; border-radius: 12px; border: 1px solid var(--line);
+}
+.react-name button {
+  font: inherit; font-weight: 800; padding: 12px 16px; border-radius: 12px; border: 0; background: var(--ink); color: #fff; cursor: pointer;
+}
+.react-back { margin: 18px 0 0; }
