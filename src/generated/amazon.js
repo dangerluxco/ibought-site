@@ -17,13 +17,13 @@ export function productUrlFor(asin) {
 }
 /**
  * THE one place the outgoing link is built: our recommendation page,
- * ibought.online/r/#<ASIN>/<name-with-hyphens>. The page (repo ibought-site,
- * r/index.html) reads the part after # in the friend's browser and shows the
- * "View on Amazon" button; any affiliate tag lives there, never in the app.
- * An optional third part is the Amazon image id, so the page can show the
- * picture, and an optional fourth is the sharer's key (signed-in users only),
- * so the page can count that a friend opened it:
- * .../r/#<ASIN>/<name>/<imageId>/<shareKey>. "-" fills an empty earlier part.
+ * go.ibought.online/r/<ASIN>/<name-with-hyphens>/<imageId>[#<shareKey>].
+ * The product sits in the PATH so link previews (Messages) can show its photo:
+ * ibought-app/share-server serves the ibought.online/r/ page with the photo as
+ * og:image. Any affiliate tag lives in that page, never in the app. The image
+ * id is optional; the sharer's key (signed-in users only, so the page can
+ * count that a friend opened it) stays after "#", so it never reaches a server.
+ * Old ibought.online/r/#<ASIN>/... links keep working.
  */
 export function shareUrlFor(asin, title, image, shareKey) {
     const slug = shortTitle(title)
@@ -32,11 +32,8 @@ export function shareUrlFor(asin, title, image, shareKey) {
         .slice(0, 60);
     const imageId = amazonImageId(image);
     const key = shareKey && /^[a-z0-9]{10}$/.test(shareKey) ? shareKey : null;
-    if (key)
-        return `https://ibought.online/r/#${asin}/${slug || '-'}/${imageId || '-'}/${key}`;
-    if (imageId)
-        return `https://ibought.online/r/#${asin}/${slug || '-'}/${imageId}`;
-    return `https://ibought.online/r/#${asin}${slug ? `/${slug}` : ''}`;
+    const path = [asin, slug || '-', ...(imageId ? [imageId] : [])].join('/');
+    return `https://go.ibought.online/r/${path}${key ? `#${key}` : ''}`;
 }
 /** "https://m.media-amazon.com/images/I/71abc._SL500_.jpg" → "71abc". */
 export function amazonImageId(url) {
