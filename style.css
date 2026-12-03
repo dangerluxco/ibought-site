@@ -144,3 +144,5 @@ article .date { color: var(--dim); font-size: 15px; margin-top: 0; }
   font: inherit; font-weight: 800; padding: 12px 16px; border-radius: 12px; border: 0; background: var(--ink); color: #fff; cursor: pointer;
 }
 .react-back { margin: 18px 0 0; }
+.haves-line { display: block; font-size: 13px; font-weight: 700; color: var(--ink); margin-top: 4px; }
+.haves-line[hidden] { display: none; }

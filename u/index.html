@@ -132,6 +132,22 @@
         a.appendChild(pic);
         a.appendChild(b);
         if (note) { var q = document.createElement('q'); q.textContent = note; a.appendChild(q); }
+        // "🙌 8 people on iBought have this too": public anonymous count (haves).
+        var haves = document.createElement('small');
+        haves.className = 'haves-line';
+        haves.hidden = true;
+        a.appendChild(haves);
+        fetch('https://firestore.googleapis.com/v1/projects/ibought-14838/databases/(default)/documents:runAggregationQuery?key=AIzaSyBrhS6xJ-B5u4W5fXgvn3fGMLjeRI4Huro', {
+          method: 'POST', headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ structuredAggregationQuery: {
+            aggregations: [{ alias: 'n', count: {} }],
+            structuredQuery: { from: [{ collectionId: 'haves' }], where: { fieldFilter: { field: { fieldPath: 'asin' }, op: 'EQUAL', value: { stringValue: asin } } } }
+          } })
+        }).then(function (r) { return r.json(); }).then(function (j) {
+          var v = j && j[0] && j[0].result && j[0].result.aggregateFields && j[0].result.aggregateFields.n;
+          var n = v ? Number(v.integerValue) : 0;
+          if (n > 0) { haves.textContent = '🙌 ' + n + (n === 1 ? ' person has' : ' people have') + ' this too'; haves.hidden = false; }
+        }).catch(function () {});
         var go = document.createElement('span');
         go.textContent = 'See it';
         a.appendChild(go);
