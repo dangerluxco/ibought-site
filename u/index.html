@@ -63,7 +63,7 @@
 <footer class="site">
   <div class="wrap">
     <p><a href="/">What is iBought?</a> · <a href="/support/">Support</a> · <a href="/privacy/">Privacy</a> · <a id="report" href="/support/" hidden>Report this page</a></p>
-    <p>As an Amazon Associate I earn from qualifying purchases. iBought is not affiliated with, sponsored by, or endorsed by Amazon.</p>
+    <p><span id="site-disclosure">As an Amazon Associate I earn from qualifying purchases. </span>iBought is not affiliated with, sponsored by, or endorsed by Amazon.</p>
   </div>
 </footer>
 
@@ -95,8 +95,10 @@
       var ownerTag = /^[a-z0-9][a-z0-9-]{1,40}-20$/.test(val(f.tag) || '');
       if (ownerTag) {
         document.getElementById('owner-disclosure').textContent =
-          'As an Amazon Associate, ' + (name || 'the owner of this page') + ' earns from qualifying purchases.';
+          (name || 'This page’s owner') + ': “As an Amazon Associate I earn from qualifying purchases.” Amazon links from this page are paid links.';
         document.getElementById('owner-disclosure').hidden = false;
+        // One earner per page: iBought earns nothing here, so its own line goes.
+        document.getElementById('site-disclosure').hidden = true;
       }
       var picks = (f.picks && f.picks.arrayValue && f.picks.arrayValue.values) || [];
       document.getElementById('title').textContent = name ? name + '’s picks' : 'My picks';

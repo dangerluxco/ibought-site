@@ -207,7 +207,8 @@
         var ownerName = ((f.name && f.name.stringValue) || '').trim().slice(0, 40);
         document.getElementById('go').href = 'https://www.amazon.com/dp/' + asin + '?tag=' + encodeURIComponent(ownerTag);
         var d = document.getElementById('disclosure');
-        d.textContent = 'As an Amazon Associate, ' + (ownerName || 'the owner of this picks page') + ' earns from qualifying purchases.';
+        d.textContent = (ownerName || 'The picks page owner') + ': “As an Amazon Associate I earn from qualifying purchases.”';
+        document.getElementById('go').textContent = 'View on Amazon (paid link)';
         d.hidden = false;
       })
       .catch(function () {});
