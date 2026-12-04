@@ -83,6 +83,13 @@
 (function () {
   // Amazon Associates tracking tag. Empty = plain product link, no disclosure.
   var TAG = 'ibought08-20';
+  // Temu affiliate switch. EMPTY until Temu approves iBought in writing (its
+  // affiliate policy bars affiliate links in apps it has not approved). When
+  // approved, put the tracking query from Temu's link tool here (no leading
+  // "?" or "&", e.g. 'aff_code=XXXX'); it is added to every "View on Temu"
+  // button and the disclosure shows. Website only: no app build needed.
+  var TEMU_PARAMS = '';
+  var TEMU_OK = /^[A-Za-z0-9_.~=&%-]{1,300}$/.test(TEMU_PARAMS);
 
   // Link format: /r/#<ASIN>/<name-with-hyphens>. Everything after # stays in
   // the browser; it is never sent to the server.
@@ -116,12 +123,18 @@
     document.getElementById('missing').hidden = false;
     return;
   }
-  // Temu links carry NO affiliate tag until Temu approves iBought in writing
-  // (its affiliate policy bars links in unapproved apps), so no disclosure either.
+  // Temu links carry a tag only once TEMU_PARAMS is set (see above).
   var url = temuId
-    ? 'https://www.temu.com/goods.html?goods_id=' + temuId
+    ? 'https://www.temu.com/goods.html?goods_id=' + temuId + (TEMU_OK ? '&' + TEMU_PARAMS : '')
     : 'https://www.amazon.com/dp/' + asin + (TAG ? '?tag=' + encodeURIComponent(TAG) : '');
-  if (temuId) document.getElementById('go').textContent = 'View on Temu';
+  if (temuId) {
+    document.getElementById('go').textContent = TEMU_OK ? 'View on Temu (paid link)' : 'View on Temu';
+    if (TEMU_OK) {
+      var td = document.getElementById('disclosure');
+      td.textContent = 'iBought earns a commission from qualifying Temu purchases made through this link.';
+      td.hidden = false;
+    }
+  }
   document.getElementById('name').textContent = name || 'Something they bought and liked';
   document.getElementById('go').href = url;
   // Optional fourth part: the sharer's key. Tell the sharer that a friend
