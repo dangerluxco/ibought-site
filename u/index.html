@@ -45,6 +45,7 @@
     <span class="tag">Bought and recommended</span>
     <h1 id="title"></h1>
     <p class="lead">Things they paid for themselves and would buy again.</p>
+    <p class="fine" id="owner-disclosure" hidden></p>
   </div>
   <div class="picks" id="picks"></div>
   <p class="state" id="state">Loading…</p>
@@ -88,6 +89,15 @@
       var f = doc.fields;
       var name = (val(f.name) || '').trim();
       var key = val(f.k) || '';
+      // Owner's own Amazon Associates ID (optional). Product pages opened from
+      // here use it (r/ reads it from this profile via ?u=). Same rule as
+      // cleanTag in ibought-app.
+      var ownerTag = /^[a-z0-9][a-z0-9-]{1,40}-20$/.test(val(f.tag) || '');
+      if (ownerTag) {
+        document.getElementById('owner-disclosure').textContent =
+          'As an Amazon Associate, ' + (name || 'the owner of this page') + ' earns from qualifying purchases.';
+        document.getElementById('owner-disclosure').hidden = false;
+      }
       var picks = (f.picks && f.picks.arrayValue && f.picks.arrayValue.values) || [];
       document.getElementById('title').textContent = name ? name + '’s picks' : 'My picks';
       document.title = (name ? name + '’s picks' : 'Picks') + ' · iBought';
@@ -116,7 +126,7 @@
         var okImage = /^[A-Za-z0-9+_-]{6,24}$/.test(image);
         var a = document.createElement('a');
         a.className = 'pick';
-        a.href = '/r/#' + asin + '/' + slug + '/' + (okImage ? image : '-') + (/^[a-z0-9]{10}$/.test(key) ? '/' + key : '');
+        a.href = '/r/' + (ownerTag ? '?u=' + handle : '') + '#' + asin + '/' + slug + '/' + (okImage ? image : '-') + (/^[a-z0-9]{10}$/.test(key) ? '/' + key : '');
         var pic;
         if (okImage) {
           pic = document.createElement('img');

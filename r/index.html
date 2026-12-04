@@ -184,6 +184,34 @@
     });
   }
   if (TAG) document.getElementById('disclosure').hidden = false;
+
+  // Arrived from a public picks page (/u/ adds ?u=<handle>) whose owner added
+  // their OWN Amazon Associates ID: the button uses theirs and the page says
+  // they earn. Only for picks-page visitors, never for 1:1 shares (Amazon bars
+  // Associates from earning on friends and family). The ID is read from the
+  // page owner's public profile, never from the link, so a link cannot put an
+  // arbitrary tag on our domain. Same ID rule as cleanTag in ibought-app.
+  var via = '';
+  try { via = (new URLSearchParams(location.search).get('u') || '').toLowerCase(); } catch (e) {}
+  if (/^[a-z0-9_]{3,20}$/.test(via)) {
+    fetch('https://firestore.googleapis.com/v1/projects/ibought-14838/databases/(default)/documents/profiles/' + via + '?key=AIzaSyBrhS6xJ-B5u4W5fXgvn3fGMLjeRI4Huro')
+      .then(function (r) { return r.ok ? r.json() : null; })
+      .then(function (doc) {
+        var f = doc && doc.fields;
+        if (!f) return;
+        var ownerTag = (f.tag && f.tag.stringValue) || '';
+        var ownerKey = (f.k && f.k.stringValue) || '';
+        if (!/^[a-z0-9][a-z0-9-]{1,40}-20$/.test(ownerTag)) return;
+        // The link must be the owner's own (their share key), not someone else's.
+        if (hasKey && ownerKey !== shareKey) return;
+        var ownerName = ((f.name && f.name.stringValue) || '').trim().slice(0, 40);
+        document.getElementById('go').href = 'https://www.amazon.com/dp/' + asin + '?tag=' + encodeURIComponent(ownerTag);
+        var d = document.getElementById('disclosure');
+        d.textContent = 'As an Amazon Associate, ' + (ownerName || 'the owner of this picks page') + ' earns from qualifying purchases.';
+        d.hidden = false;
+      })
+      .catch(function () {});
+  }
   if (SHOW_IMAGE && /^[A-Za-z0-9+_-]{6,24}$/.test(imageId)) {
     var shot = document.getElementById('shot');
     shot.onerror = function () { shot.hidden = true; };
