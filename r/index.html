@@ -90,7 +90,9 @@
   // [#<shareKey>] instead: the path lets Messages show the product photo
   // (served by ibought-app/share-server with this same page). Both work.
   var hash = location.hash.replace(/^#/, '');
-  var inPath = location.pathname.match(/^\/r\/([A-Za-z0-9]{10}(?:\/[^/]*){0,2})\/?$/);
+  // Temu items (app 1.3.5): the id is "T" + Temu's goods id, and the image
+  // part is the path on img.kwcdn.com with "/" written as "~".
+  var inPath = location.pathname.match(/^\/r\/((?:[A-Za-z0-9]{10}|T[0-9]{6,20})(?:\/[^/]*){0,2})\/?$/);
   var parts;
   try {
     parts = inPath ? inPath[1].split('/').map(decodeURIComponent) : decodeURIComponent(hash).split('/');
@@ -109,11 +111,17 @@
   // Product picture switch. Set to false to hide pictures site-wide.
   var SHOW_IMAGE = true;
 
-  if (!/^[A-Z0-9]{10}$/.test(asin)) {
+  var temuId = (/^T([0-9]{6,20})$/.exec(asin) || [])[1] || '';
+  if (!temuId && !/^[A-Z0-9]{10}$/.test(asin)) {
     document.getElementById('missing').hidden = false;
     return;
   }
-  var url = 'https://www.amazon.com/dp/' + asin + (TAG ? '?tag=' + encodeURIComponent(TAG) : '');
+  // Temu links carry NO affiliate tag until Temu approves iBought in writing
+  // (its affiliate policy bars links in unapproved apps), so no disclosure either.
+  var url = temuId
+    ? 'https://www.temu.com/goods.html?goods_id=' + temuId
+    : 'https://www.amazon.com/dp/' + asin + (TAG ? '?tag=' + encodeURIComponent(TAG) : '');
+  if (temuId) document.getElementById('go').textContent = 'View on Temu';
   document.getElementById('name').textContent = name || 'Something they bought and liked';
   document.getElementById('go').href = url;
   // Optional fourth part: the sharer's key. Tell the sharer that a friend
@@ -183,7 +191,7 @@
       } catch (e) {}
     });
   }
-  if (TAG) document.getElementById('disclosure').hidden = false;
+  if (TAG && !temuId) document.getElementById('disclosure').hidden = false;
 
   // Arrived from a public picks page (/u/ adds ?u=<handle>) whose owner added
   // their OWN Amazon Associates ID: the button uses theirs and the page says
@@ -193,7 +201,7 @@
   // arbitrary tag on our domain. Same ID rule as cleanTag in ibought-app.
   var via = '';
   try { via = (new URLSearchParams(location.search).get('u') || '').toLowerCase(); } catch (e) {}
-  if (/^[a-z0-9_]{3,20}$/.test(via)) {
+  if (!temuId && /^[a-z0-9_]{3,20}$/.test(via)) {
     fetch('https://firestore.googleapis.com/v1/projects/ibought-14838/databases/(default)/documents/profiles/' + via + '?key=AIzaSyBrhS6xJ-B5u4W5fXgvn3fGMLjeRI4Huro')
       .then(function (r) { return r.ok ? r.json() : null; })
       .then(function (doc) {
@@ -213,7 +221,13 @@
       })
       .catch(function () {});
   }
-  if (SHOW_IMAGE && /^[A-Za-z0-9+_-]{6,24}$/.test(imageId)) {
+  if (SHOW_IMAGE && temuId && /^[A-Za-z0-9_.~-]{6,140}$/.test(imageId) && imageId.indexOf('..') < 0) {
+    var tshot = document.getElementById('shot');
+    tshot.onerror = function () { tshot.hidden = true; };
+    tshot.alt = name;
+    tshot.src = 'https://img.kwcdn.com/' + imageId.replace(/~/g, '/') + '?imageView2/2/w/500/q/80';
+    tshot.hidden = false;
+  } else if (SHOW_IMAGE && !temuId && /^[A-Za-z0-9+_-]{6,24}$/.test(imageId)) {
     var shot = document.getElementById('shot');
     shot.onerror = function () { shot.hidden = true; };
     shot.alt = name;
