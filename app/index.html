@@ -5,12 +5,13 @@
 <meta name="theme-color" content="#0b0b0d">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>My Purchases · iBought</title>
-<meta name="description" content="Sign in to see, manage and share your iBought list from any browser.">
+<meta name="description" content="iBought in your browser: your purchases, picks page, friends and community. Works on Android, iPhone and computers.">
 <meta name="robots" content="noindex">
 <link rel="icon" href="/favicon.png">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
+<link rel="manifest" href="/app/manifest.webmanifest">
 <link rel="stylesheet" href="/style.css">
-<link rel="stylesheet" href="/app/app.css">
+<link rel="stylesheet" href="/app/app.css?v=2">
 </head>
 <body>
 <header class="site">
@@ -18,7 +19,6 @@
     <a class="brand" href="/"><img src="/logo.png" alt="iBought.Online" width="105" height="42"></a>
     <nav id="nav">
       <span id="who" class="who" hidden></span>
-      <button class="link" id="account-open" hidden>Account</button>
       <button class="link" id="signout" hidden>Sign out</button>
     </nav>
   </div>
@@ -34,8 +34,10 @@
 
   <!-- Signed out -->
   <section id="auth" class="panel narrow-panel" hidden>
-    <h1>Your iBought list, in any browser</h1>
-    <p class="muted">Sign in with the same account you use in the iBought iPhone app. No account yet? Create one here, then sign in on your phone to bring your Amazon purchases across.</p>
+    <h1>iBought, in any browser</h1>
+    <p class="muted">Works on Android, iPhone and computers. Use the same account as the iBought iPhone app, or create one here.</p>
+    <button class="btn google" id="google" type="button"><span class="g" aria-hidden="true">G</span>Continue with Google</button>
+    <p class="or"><span>or use email</span></p>
     <div class="tabs" role="tablist">
       <button class="tab on" data-mode="signin" role="tab">Sign in</button>
       <button class="tab" data-mode="create" role="tab">Create account</button>
@@ -43,33 +45,155 @@
     <form id="auth-form">
       <label>Email<input id="email" type="email" autocomplete="email" required></label>
       <label>Password<input id="password" type="password" autocomplete="current-password" minlength="6" required></label>
-      <label id="invite-label" hidden>Invite code (optional)<input id="invite" type="text" autocomplete="off" autocapitalize="characters" maxlength="14" data-1p-ignore data-lpignore="true"></label>
+      <label id="invite-label">Invite code (optional)<input id="invite" type="text" autocomplete="off" autocapitalize="characters" maxlength="14" data-1p-ignore data-lpignore="true"></label>
       <button class="btn" id="auth-submit" type="submit">Sign in</button>
       <button class="link" id="forgot" type="button">Forgot password</button>
       <p class="msg error" id="auth-error" hidden></p>
       <p class="msg ok" id="auth-notice" hidden></p>
     </form>
+    <p class="muted small">Signed up on iPhone with Apple? Use “Forgot password” with that email to set a password for the web.</p>
   </section>
 
-  <!-- Signed in -->
-  <section id="list-view" hidden>
+  <!-- Signed in: tabs -->
+  <nav id="apptabs" class="apptabs" hidden>
+    <button class="apptab on" data-view="list">Purchases</button>
+    <button class="apptab" data-view="shared">Shared</button>
+    <button class="apptab" data-view="feed">Feed</button>
+    <button class="apptab" data-view="me">Account</button>
+  </nav>
+
+  <!-- Purchases -->
+  <section id="view-list" class="view" hidden>
     <div class="toolbar">
       <h1>My Purchases</h1>
       <button class="btn small" id="add-open">Add</button>
     </div>
     <div class="filters">
       <input id="search" name="purchase-search" type="search" placeholder="Search purchases" autocomplete="off" data-1p-ignore data-lpignore="true" data-form-type="other" readonly>
-      <div class="chips">
-        <button class="chip on" data-filter="all">All</button>
-        <button class="chip" data-filter="shared">Shared</button>
-      </div>
+      <div class="chips" id="store-chips"></div>
     </div>
     <p id="count" class="muted small"></p>
     <div id="rows" class="rows"></div>
     <div id="empty" class="panel center" hidden>
-      <h2>Nothing here yet</h2>
-      <p class="muted">Open the iBought app on your iPhone, sign in with this account, and tap “Get my Amazon purchases”. Your list appears here within a few seconds. You can also add an item by link with the Add button.</p>
+      <h2>Share what you already love</h2>
+      <p class="muted">Bring in your purchases with the Add button: download your order history file from Amazon, or add items one at a time by link. Then pick one and send it to a friend.</p>
+      <button class="btn" id="empty-add">Add purchases</button>
+      <p class="muted small">On an iPhone, the iBought app can also bring in Amazon and Temu orders straight from your account; they show up here too.</p>
     </div>
+  </section>
+
+  <!-- Shared -->
+  <section id="view-shared" class="view" hidden>
+    <h1>Shared</h1>
+    <button class="badgebar" id="badges-open">
+      <span class="medal" aria-hidden="true">🏅</span>
+      <span class="badgebar-text"><b id="badge-count"></b><small id="badge-next"></small></span>
+      <span aria-hidden="true">›</span>
+    </button>
+    <div id="shared-rows" class="rows"></div>
+    <p id="shared-empty" class="muted center" hidden>Nothing shared yet. Open a purchase and send it to a friend; it will show up here.</p>
+  </section>
+
+  <!-- Feed -->
+  <section id="view-feed" class="view" hidden>
+    <div class="toolbar">
+      <h1>Feed</h1>
+      <button class="btn small ghost" id="feed-refresh">Refresh</button>
+    </div>
+    <div class="tabs feed-tabs" role="tablist">
+      <button class="tab on" data-feed="friends" role="tab">Friends</button>
+      <button class="tab" data-feed="community" role="tab">Community</button>
+    </div>
+    <div id="feed-friends">
+      <form id="friend-form" class="inline-form">
+        <input id="friend-input" type="text" placeholder="Friend’s picks link or name" autocomplete="off" autocapitalize="none" data-1p-ignore data-lpignore="true">
+        <button class="btn small" type="submit">Follow</button>
+      </form>
+      <p class="msg error" id="friend-error" hidden></p>
+      <div id="friend-chips" class="friend-chips"></div>
+      <div id="friend-posts" class="rows"></div>
+      <p id="friends-empty" class="muted center" hidden></p>
+    </div>
+    <div id="feed-community" hidden>
+      <p class="muted small">Shared by people who use iBought, with no names attached. To add one of yours, open an item and turn on “Share with the community”.</p>
+      <div id="community-rows" class="rows"></div>
+      <p id="community-empty" class="muted center" hidden></p>
+    </div>
+  </section>
+
+  <!-- Account -->
+  <section id="view-me" class="view" hidden>
+    <h1>Your account</h1>
+    <div class="panel">
+      <div class="me-top">
+        <button class="avatar-btn" id="photo-btn" type="button" aria-label="Change your profile photo"><span id="me-avatar" class="avatar big"></span><span class="cam" aria-hidden="true">📷</span></button>
+        <div>
+          <p class="label">Signed in as</p>
+          <p id="me-email"></p>
+          <p class="muted small">Your photo is shown only on your picks page, if you set one up.</p>
+          <button class="link nomargin" id="photo-remove" hidden>Remove photo</button>
+        </div>
+      </div>
+      <input id="photo-file" type="file" accept="image/*" hidden>
+      <p class="msg error" id="photo-error" hidden></p>
+    </div>
+
+    <div class="panel">
+      <p class="label">Your name on shares</p>
+      <p class="muted small">Friends see “<span id="sender-example">Dan</span> bought this and recommends it” in the link you send.</p>
+      <form id="sender-form" class="inline-form">
+        <input id="sender-name" type="text" maxlength="20" placeholder="Your first name" autocomplete="given-name">
+        <button class="btn small" type="submit">Save</button>
+      </form>
+      <p class="msg ok" id="sender-notice" hidden></p>
+    </div>
+
+    <div class="panel" id="invite-panel" hidden>
+      <p class="label">Invite friends</p>
+      <p class="muted small">Send your invite link. When a friend creates an account with your code, it counts here and toward your badges. You only see the number, never who joined.</p>
+      <p class="code" id="invite-code"></p>
+      <p id="invite-joined"></p>
+      <div class="actions two">
+        <button class="btn" id="invite-share">Invite a friend</button>
+        <button class="btn ghost" id="invite-copy">Copy invite link</button>
+      </div>
+      <p class="msg ok" id="invite-notice" hidden></p>
+    </div>
+
+    <div class="panel">
+      <p class="label">My picks page</p>
+      <p class="muted small">One public link with the items you choose to recommend. Turn on “Show on my picks page” on any item to add it. Anyone with the link can see those items and your notes on them; nothing else from your list.</p>
+      <form id="page-form">
+        <label>Name shown on the page<input id="page-name" type="text" maxlength="40" placeholder="For example Dan"></label>
+        <label>Link name<input id="page-handle" type="text" maxlength="20" placeholder="Letters and numbers, for example dan" autocapitalize="none" autocomplete="off" data-1p-ignore data-lpignore="true"></label>
+        <p class="label">Earn from your picks page (optional)</p>
+        <p class="muted small">Have an Amazon Associates account? Add your tracking ID and people who shop from your picks page buy through your link, so Amazon pays you. Links you send to friends keep iBought’s link: Amazon does not let Associates earn from friends and family.</p>
+        <label>Your tracking ID<input id="page-tag" type="text" maxlength="44" placeholder="For example yourname-20" autocapitalize="none" autocomplete="off" data-1p-ignore data-lpignore="true"></label>
+        <label class="check" id="tag-check-label" hidden><input id="tag-check" type="checkbox"><span>This ID is mine, ibought.online is on “Edit your website and mobile app list” in my Amazon Associates account, and I follow Amazon’s rules. My page will show “As an Amazon Associate I earn from qualifying purchases.” Purchases by my own friends and family do not count under Amazon’s rules.</span></label>
+        <p class="muted small" id="page-status"></p>
+        <button class="btn" id="page-save" type="submit">Create my page</button>
+      </form>
+      <div class="actions two" id="page-actions" hidden>
+        <a class="btn ghost" id="page-view" target="_blank" rel="noopener">See my page</a>
+        <button class="btn ghost" id="page-copy">Copy my page link</button>
+      </div>
+      <button class="link nomargin danger" id="page-remove" hidden>Take my page down</button>
+      <p class="msg error" id="page-error" hidden></p>
+      <p class="msg ok" id="page-notice" hidden></p>
+    </div>
+
+    <div class="panel">
+      <p class="label">Delete everything</p>
+      <p class="muted small">Removes every purchase, note and share count from your account and from phones signed in to it.</p>
+      <button class="btn ghost danger" id="wipe">Delete everything</button>
+      <hr>
+      <p class="label">Delete account</p>
+      <p class="muted small">Permanently deletes your account, your picks page and everything stored in it. A list already on a phone stays on that phone.</p>
+      <label id="delete-password-label">Password<input id="delete-password" type="password" autocomplete="current-password"></label>
+      <button class="btn danger-solid" id="delete-account">Delete account</button>
+      <p class="msg error" id="account-error" hidden></p>
+    </div>
+    <p class="muted small center"><a href="mailto:support@ibought.online?subject=iBought%20web%3A%20feedback%20or%20feature%20idea">Ideas &amp; feedback</a></p>
   </section>
 </main>
 
@@ -79,18 +203,25 @@
   <img id="item-img" class="shot" alt="" hidden>
   <h2 id="item-title"></h2>
   <p id="item-date" class="muted small"></p>
+  <div id="item-social" class="item-social"></div>
   <label>Why you recommend it (optional)<textarea id="item-note" maxlength="280" rows="3" placeholder="Best one I’ve tried. Worth it."></textarea></label>
   <p class="label">Your friend will get</p>
   <pre id="item-preview" class="bubble"></pre>
+  <label id="item-sender-label" hidden>Your first name, so your friend sees who it’s from (optional)<input id="item-sender" type="text" maxlength="20" autocomplete="given-name" placeholder="Dan"></label>
+  <div class="toggles" id="item-toggles">
+    <label class="switch-row"><span><b>Show on my picks page</b><small id="pick-hint"></small></span><input type="checkbox" id="item-pick" role="switch"></label>
+    <label class="switch-row"><span><b>Share with the community</b><small>Anonymous: everyone sees the product, never your name, photo or note</small></span><input type="checkbox" id="item-community" role="switch"></label>
+  </div>
   <div class="actions">
     <button class="btn" id="item-share" hidden>Share</button>
-    <button class="btn" id="item-copy">Copy message</button>
-    <a class="btn ghost" id="item-email">Email it</a>
     <a class="btn ghost" id="item-text">Text it</a>
+    <button class="btn ghost" id="item-copy">Copy message</button>
+    <a class="btn ghost" id="item-email">Email it</a>
     <button class="btn ghost" id="item-copylink">Copy link</button>
     <a class="btn ghost" id="item-product" target="_blank" rel="noopener">See the product</a>
   </div>
   <p class="msg ok" id="item-notice" hidden></p>
+  <p class="msg error" id="item-error" hidden></p>
 </dialog>
 
 <!-- Add -->
@@ -104,39 +235,40 @@
     <button class="btn" type="submit">Add to my purchases</button>
   </form>
   <hr>
-  <p class="label">Import Amazon’s data file</p>
-  <p class="muted small">From Amazon’s “Request Your Data” export, choose Retail.OrderHistory.1.csv.</p>
+  <p class="label">Import your Amazon order history</p>
+  <ol class="muted small steps-list">
+    <li>Open <a href="https://www.amazon.com/hz/privacy-central/data-requests/preview.html" target="_blank" rel="noopener">Amazon’s Request Your Data page</a> and request “Your Orders”.</li>
+    <li>Amazon emails you a download link, usually within a day or two.</li>
+    <li>Unzip it and choose <b>Retail.OrderHistory.1.csv</b> here.</li>
+  </ol>
   <input id="add-file" type="file" accept=".csv,text/csv">
-  <p class="muted small">To bring in purchases straight from your Amazon account, use the iPhone app: it signs in on Amazon’s own page, which a website cannot do.</p>
+  <p class="muted small">On an iPhone, the iBought app can bring in Amazon and Temu orders straight from your account in a minute; a website cannot sign in to Amazon or Temu for you.</p>
   <p class="msg error" id="add-error" hidden></p>
   <p class="msg ok" id="add-notice" hidden></p>
 </dialog>
 
-<!-- Account -->
-<dialog id="account">
+<!-- Badges -->
+<dialog id="badges">
   <div class="dialog-head"><button class="link" data-close>Close</button></div>
-  <h2>Account</h2>
-  <p class="muted" id="account-email"></p>
-  <p class="muted small">Your list, notes and share counts are stored in this account so the iPhone app and this site stay in step.</p>
-  <hr>
-  <p class="label">Delete everything</p>
-  <p class="muted small">Removes every purchase, note and share count from your account and from phones signed in to it.</p>
-  <button class="btn ghost danger" id="wipe">Delete everything</button>
-  <hr>
-  <p class="label">Delete account</p>
-  <p class="muted small">Permanently deletes your account and everything stored in it. A list already on your phone stays on that phone.</p>
-  <label>Password<input id="delete-password" type="password" autocomplete="current-password"></label>
-  <button class="btn danger-solid" id="delete-account">Delete account</button>
-  <p class="msg error" id="account-error" hidden></p>
+  <h2>Badges</h2>
+  <p class="muted small">Earned for sharing and for recommendations friends read. Badges are just for fun: they unlock nothing and never depend on anyone buying.</p>
+  <div id="badge-grid" class="badge-grid"></div>
+</dialog>
+
+<!-- Friend -->
+<dialog id="friend">
+  <div class="dialog-head"><button class="link" data-close>Close</button><span><button class="link" id="friend-report">Report this page</button><button class="link danger" id="friend-remove">Remove</button></span></div>
+  <div class="friend-head"><span id="friend-avatar" class="avatar big"></span><div><h2 id="friend-name"></h2><p class="muted small">Things they bought and would recommend</p></div></div>
+  <div id="friend-picks" class="rows single"></div>
 </dialog>
 
 <footer class="site">
   <div class="wrap">
     <p><a href="/support/">Support</a> · <a href="/privacy/">Privacy</a></p>
-    <p>iBought is not affiliated with, sponsored by, or endorsed by Amazon.</p>
+    <p>iBought is not affiliated with, sponsored by, or endorsed by Amazon or Temu.</p>
   </div>
 </footer>
 
-<script type="module" src="/app/app.js"></script>
+<script type="module" src="/app/app.js?v=2"></script>
 </body>
 </html>

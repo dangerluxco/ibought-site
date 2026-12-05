@@ -85,5 +85,12 @@
     <p>iBought is not affiliated with, sponsored by, or endorsed by Amazon.</p>
   </div>
 </footer>
+<script>
+// Android has no iBought app: send the App Store buttons to the web app instead.
+if (/Android/i.test(navigator.userAgent)) document.querySelectorAll('a[href*="apps.apple.com"]').forEach(function (a) {
+  a.href = '/app/';
+  if (/App Store/.test(a.textContent)) a.textContent = 'Use iBought free in your browser';
+});
+</script>
 </body>
 </html>

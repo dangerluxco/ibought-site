@@ -23,9 +23,10 @@ export function productUrlFor(asin) {
  * og:image. Any affiliate tag lives in that page, never in the app. The image
  * id is optional; the sharer's key (signed-in users only, so the page can
  * count that a friend opened it) stays after "#", so it never reaches a server.
+ * Optional `?by=<first name>` puts the sharer's name in the preview title.
  * Old ibought.online/r/#<ASIN>/... links keep working.
  */
-export function shareUrlFor(asin, title, image, shareKey) {
+export function shareUrlFor(asin, title, image, shareKey, by) {
     const slug = shortTitle(title)
         .replace(/[^A-Za-z0-9]+/g, '-')
         .replace(/^-+|-+$/g, '')
@@ -33,7 +34,23 @@ export function shareUrlFor(asin, title, image, shareKey) {
     const imageId = amazonImageId(image);
     const key = shareKey && /^[a-z0-9]{10}$/.test(shareKey) ? shareKey : null;
     const path = [asin, slug || '-', ...(imageId ? [imageId] : [])].join('/');
-    return `https://go.ibought.online/r/${path}${key ? `#${key}` : ''}`;
+    const name = cleanFirstName(by);
+    const query = name ? `?by=${encodeURIComponent(name)}` : '';
+    return `https://go.ibought.online/r/${path}${query}${key ? `#${key}` : ''}`;
+}
+/**
+ * The sharer's first name for "Dan bought this and recommends it" (link
+ * preview and page). Letters, spaces, . ' - only, 20 characters, first word
+ * kept when the whole name is too long. Null when nothing usable is left.
+ * The page and share-server apply the same rule.
+ */
+export function cleanFirstName(raw) {
+    if (!raw)
+        return null;
+    let s = raw.replace(/[^A-Za-z .'-]/g, '').replace(/\s+/g, ' ').trim();
+    if (s.length > 20)
+        s = s.split(' ')[0].slice(0, 20);
+    return /^[A-Za-z][A-Za-z .'-]{0,19}$/.test(s) ? s : null;
 }
 /** "https://m.media-amazon.com/images/I/71abc._SL500_.jpg" → "71abc". */
 export function amazonImageId(url) {
@@ -93,6 +110,20 @@ export function largerImage(url) {
  * the part before the first separator: "8 in 1 Smart Fried Egg Cooker, Egg
  * Maker, Nonstick, ..." becomes "8 in 1 Smart Fried Egg Cooker".
  */
+/**
+ * The product name without Amazon's own name, for text that leaves the phone in
+ * a message (share text and the link's name slug). Amazon's trademark rules
+ * bar its marks in SMS (Trademark Guidelines 3(iv)); "Amazon Basics Desk Lamp"
+ * goes out as "Basics Desk Lamp". Never used for what the app shows the owner.
+ */
+export function withoutAmazonName(title) {
+    const t = title
+        .replace(/\bamazon(?:\.com)?(?:['’]s)?\b/gi, ' ')
+        .replace(/\s+/g, ' ')
+        .replace(/^[\s\-–—|,:;.]+/, '')
+        .trim();
+    return t || 'Something I bought';
+}
 export function shortTitle(title) {
     const t = title.replace(/\s+/g, ' ').trim();
     if (t.length <= 60)
