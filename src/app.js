@@ -26,12 +26,15 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
+  addDoc,
   arrayUnion,
   collection,
+  collectionGroup,
   deleteDoc,
   doc,
   getCountFromServer,
   getDoc,
+  getDocFromServer,
   getDocs,
   getFirestore,
   limit,
@@ -61,6 +64,7 @@ import { computeBadges, nextBadge, remaining } from './generated/badges.js';
 import { parseOrderHistoryCsv } from './generated/csv.js';
 import { temuProductUrl, temuShareUrl } from './generated/temu.js';
 import { SHELF_OFF, friendsVisibility, shelfDocId, shelfItem, shelfSig } from './generated/privacy.js';
+import { commentBlocked } from './generated/commentFilter.js';
 
 // Dan's wording; must match SHARE_LEAD in ibought-app/services/share.ts.
 const SHARE_LEAD = 'Check out what iBought Online! I highly recommend it:';
@@ -142,6 +146,17 @@ function ago(ms) {
   if (hours < 24) return `${hours} h ago`;
   const days = Math.round(hours / 24);
   return days < 30 ? `${days} d ago` : `${Math.round(days / 30)} mo ago`;
+}
+
+/** "just now", "5 min", "3 h", "2 d" (same as ibought-app/utils/ago.ts). */
+function shortAgo(ms) {
+  if (!ms) return '';
+  const mins = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  if (mins < 60) return mins <= 1 ? 'just now' : `${mins} min`;
+  const hours = Math.round(mins / 60);
+  if (hours < 24) return `${hours} h`;
+  const days = Math.round(hours / 24);
+  return days < 30 ? `${days} d` : `${Math.round(days / 30)} mo`;
 }
 
 /** Same wording as the app's reactionLines (services/social.ts). */
@@ -314,6 +329,11 @@ function start() {
     itemsReady = false;
     people = { ...EMPTY_PEOPLE };
     friendRecent = {};
+    stopInbox();
+    statsCache.clear();
+    cardCache.clear();
+    cardNow.clear();
+    if ($('post').open) $('post').close();
     show($('auth'), !u);
     show($('apptabs'), !!u);
     show($('signout'), !!u);
@@ -323,10 +343,14 @@ function start() {
       return;
     }
     setView(viewFromHash());
-    setDoc(doc(db, 'users', u.uid), { email: u.email || null }, { merge: true }).catch(() => {});
+    // Wait for this write before reading the account: read too early, the
+    // read can come back as just this pending { email } (no share key, sharing
+    // off), which used to make a new share key and pull the friends' copy.
+    const wrote = setDoc(doc(db, 'users', u.uid), { email: u.email || null }, { merge: true }).catch(() => {});
     listen();
-    refreshSocial().catch(() => {});
+    wrote.then(() => refreshSocial()).catch(() => {});
     refreshPeople().catch(() => {});
+    startInbox(u.uid);
   });
 
   // ------------------------------------------------------------------ views
@@ -389,7 +413,9 @@ function start() {
   async function refreshSocial() {
     const uid = user.uid;
     const userRef = doc(db, 'users', uid);
-    const data = (await getDoc(userRef)).data() || {};
+    // From the server only: deciding from a partial local copy would replace
+    // the share key and switch "friends can see" off (see sign-in above).
+    const data = (await getDocFromServer(userRef)).data() || {};
     let shareKey = typeof data.shareKey === 'string' ? data.shareKey : null;
     if (!shareKey) {
       shareKey = randomKey();
@@ -799,6 +825,8 @@ function start() {
     if (social.shareKey) await deleteDoc(doc(db, 'codes', social.shareKey)).catch(() => {});
     const shelfSnap = await getDocs(collection(db, 'shelves', uid, 'items')).catch(() => null);
     const docs = shelfSnap ? shelfSnap.docs : [];
+    // Friends' likes and comments under each item go with it.
+    for (const d of docs) await deleteItemTalk(uid, d.id);
     for (let i = 0; i < docs.length; i += BATCH) {
       const batch = writeBatch(db);
       docs.slice(i, i + BATCH).forEach((d) => batch.delete(d.ref));
@@ -834,6 +862,380 @@ function start() {
     if (i.asin) return shareUrlFor(i.asin, i.title, i.image);
     if (i.temuId) return temuShareUrl(i.temuId, i.title, i.image);
     return null;
+  }
+
+  // ------------------------------------------------------- likes + comments
+  // Port of ibought-app/services/posts.ts. Keep in step.
+  //   shelves/{owner}/items/{item}/likes/{uid}     { uid, at }
+  //   shelves/{owner}/items/{item}/comments/{cid}  { uid, text, at }
+  //   users/{to}/activity/{aid}                    { from, kind, owner, item, title, text, at }
+  // Only the owner and the owner's friends can read or add them. A like or
+  // comment alerts the owner; the owner's comment alerts every other commenter.
+  const MAX_COMMENT = 500;
+  const clip = (s, n) => (s.length > n ? `${s.slice(0, n - 1)}…` : s);
+  const cardCache = new Map(); // uid -> Promise(card)
+  const cardNow = new Map(); // uid -> card, once loaded
+  const knownCard = (uid) => cardNow.get(uid) || null;
+  function cardOf(uid) {
+    if (!cardCache.has(uid)) cardCache.set(uid, card(uid).then((c) => { cardNow.set(uid, c); return c; }));
+    return cardCache.get(uid);
+  }
+  const talkName = (c, uid) => (user && uid === user.uid ? 'You' : (c && c.name) || 'An iBought friend');
+
+  // Counts under each friend purchase (cached a minute; this browser's own likes change them at once).
+  const statsCache = new Map(); // "owner/item" -> { at, stats: { likes: [], comments, mine } }
+  const statsWaiters = new Map(); // key -> Set(render fn)
+  const statsKey = (owner, item) => `${owner}/${item}`;
+  function statsChanged(key) { (statsWaiters.get(key) || new Set()).forEach((fn) => fn()); }
+  function bumpStats(owner, item, change) {
+    const key = statsKey(owner, item);
+    const e = statsCache.get(key);
+    if (e) statsCache.set(key, { at: e.at, stats: change(e.stats) });
+    statsChanged(key);
+  }
+  const statsLoading = new Set();
+  async function loadStats(owner, item) {
+    const key = statsKey(owner, item);
+    const e = statsCache.get(key);
+    if ((e && Date.now() - e.at < 60000) || statsLoading.has(key) || !user) return;
+    statsLoading.add(key);
+    try {
+      const [likes, count] = await Promise.all([
+        getDocs(collection(db, 'shelves', owner, 'items', item, 'likes')),
+        getCountFromServer(collection(db, 'shelves', owner, 'items', item, 'comments')),
+      ]);
+      const ids = likes.docs.map((d) => d.id);
+      statsCache.set(key, { at: Date.now(), stats: { likes: ids, comments: count.data().count, mine: !!user && ids.includes(user.uid) } });
+      statsChanged(key);
+    } catch { /* not friends any more, or offline */ }
+    statsLoading.delete(key);
+  }
+
+  async function sendAlert(to, id, a) {
+    if (!user || to === user.uid) return;
+    await setDoc(doc(db, 'users', to, 'activity', id), {
+      from: user.uid, kind: a.kind, owner: a.owner, item: a.item,
+      title: clip(a.title || '', 120), text: clip(a.text || '', 200), at: serverTimestamp(),
+    });
+  }
+  async function setLiked(owner, item, liked, title) {
+    if (!user) throw new Error('Sign in first.');
+    const uid = user.uid;
+    const r = doc(db, 'shelves', owner, 'items', item, 'likes', uid);
+    const aid = `like_${item}_${uid}`.slice(0, 140);
+    const flip = (on) => (s) => ({ ...s, mine: on, likes: on ? [...new Set([...s.likes, uid])] : s.likes.filter((x) => x !== uid) });
+    bumpStats(owner, item, flip(liked));
+    try {
+      if (liked) {
+        await setDoc(r, { uid, at: serverTimestamp() });
+        await sendAlert(owner, aid, { kind: 'like', owner, item, title, text: '' }).catch(() => {});
+      } else {
+        await deleteDoc(r);
+        if (owner !== uid) await deleteDoc(doc(db, 'users', owner, 'activity', aid)).catch(() => {});
+      }
+    } catch (e) {
+      bumpStats(owner, item, flip(!liked));
+      throw e;
+    }
+  }
+  async function addComment(owner, item, text, title, thread) {
+    const body = text.trim().slice(0, MAX_COMMENT);
+    if (!user || !body) return;
+    const uid = user.uid;
+    const r = await addDoc(collection(db, 'shelves', owner, 'items', item, 'comments'), { uid, text: body, at: serverTimestamp() });
+    const aid = `c_${r.id}`;
+    if (uid !== owner) {
+      await sendAlert(owner, aid, { kind: 'comment', owner, item, title, text: body }).catch(() => {});
+    } else {
+      const others = [...new Set(thread.map((c) => c.uid))].filter((x) => x && x !== uid).slice(0, 30);
+      await Promise.all(others.map((to) => sendAlert(to, aid, { kind: 'reply', owner, item, title, text: body }).catch(() => {})));
+    }
+  }
+  async function deleteComment(owner, item, c, thread) {
+    if (!user) return;
+    const uid = user.uid;
+    await deleteDoc(doc(db, 'shelves', owner, 'items', item, 'comments', c.id));
+    if (c.uid !== uid) return;
+    const aid = `c_${c.id}`;
+    const told = c.uid === owner ? [...new Set(thread.map((x) => x.uid))].filter((x) => x !== uid) : [owner];
+    await Promise.all(told.map((to) => deleteDoc(doc(db, 'users', to, 'activity', aid)).catch(() => {})));
+  }
+
+  /** ♥ Like · 💬 Comment with counts, under a friend's purchase. */
+  function postBar(owner, item, title, onComment) {
+    const bar = el('div', 'post-bar');
+    const like = el('button', 'post-btn');
+    const talk = el('button', 'post-btn');
+    const key = statsKey(owner, item);
+    let attached = false;
+    const draw = () => {
+      // A bar thrown away by a re-render stops listening.
+      if (bar.isConnected) attached = true;
+      else if (attached) { statsWaiters.get(key)?.delete(draw); return; }
+      const s = statsCache.get(key)?.stats;
+      const n = s ? s.likes.length : 0;
+      const c = s ? s.comments : 0;
+      like.replaceChildren(el('span', s?.mine ? 'heart on' : 'heart', s?.mine ? '♥' : '♡'), el('span', null, n ? String(n) : 'Like'));
+      like.classList.toggle('on', !!s?.mine);
+      like.setAttribute('aria-pressed', s?.mine ? 'true' : 'false');
+      like.setAttribute('aria-label', `${s?.mine ? 'Unlike' : 'Like'}${n ? `, ${n} likes` : ''}`);
+      talk.replaceChildren(el('span', 'bubble', '💬'), el('span', null, c ? String(c) : 'Comment'));
+      talk.setAttribute('aria-label', `Comments${c ? `, ${c}` : ''}`);
+    };
+    if (!statsWaiters.has(key)) statsWaiters.set(key, new Set());
+    statsWaiters.get(key).add(draw);
+    like.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mine = !!statsCache.get(key)?.stats.mine;
+      setLiked(owner, item, !mine, title).catch(() => alert('Could not save that. Check your connection and try again.'));
+    });
+    talk.addEventListener('click', (e) => { e.stopPropagation(); onComment(); });
+    bar.append(like, talk);
+    draw();
+    loadStats(owner, item);
+    return bar;
+  }
+
+  // The thread: one shared purchase, its likes and comments (live while open).
+  let postOpen = null; // { owner, item, entry, likes, comments, stop }
+  async function openPost(owner, item) {
+    closePostWatch();
+    const cur = { owner, item, entry: null, state: 'loading', likes: [], comments: [], stop: [] };
+    postOpen = cur;
+    $('post-text').value = '';
+    say($('post-error'), '');
+    renderPost();
+    if (!$('post').open) $('post').showModal();
+    cardOf(owner).then(() => postOpen === cur && renderPost());
+    getDoc(doc(db, 'shelves', owner, 'items', item))
+      .then((s) => { if (postOpen !== cur) return; cur.entry = s.exists() ? toEntry(s.id, s.data()) : null; cur.state = s.exists() ? 'ok' : 'gone'; renderPost(); })
+      .catch(() => { if (postOpen === cur) { cur.state = 'error'; renderPost(); } });
+    cur.stop.push(onSnapshot(
+      query(collection(db, 'shelves', owner, 'items', item, 'comments'), orderBy('at', 'asc'), limit(300)),
+      (snap) => {
+        cur.comments = snap.docs.map((d) => { const x = d.data(); return { id: d.id, uid: String(x.uid || ''), text: String(x.text || ''), at: msOf(x.at) || Date.now() }; });
+        bumpStats(owner, item, (s) => ({ ...s, comments: cur.comments.length }));
+        Promise.all(cur.comments.map((c) => cardOf(c.uid))).then(() => postOpen === cur && renderPost());
+        renderPost();
+      },
+      () => { if (cur.state === 'loading') { cur.state = 'error'; renderPost(); } },
+    ));
+    cur.stop.push(onSnapshot(
+      collection(db, 'shelves', owner, 'items', item, 'likes'),
+      (snap) => {
+        cur.likes = snap.docs.map((d) => d.id);
+        bumpStats(owner, item, (s) => ({ ...s, likes: cur.likes, mine: !!user && cur.likes.includes(user.uid) }));
+        Promise.all(cur.likes.slice(0, 2).map(cardOf)).then(() => postOpen === cur && renderPost());
+        renderPost();
+      },
+      () => {},
+    ));
+  }
+  function closePostWatch() {
+    if (postOpen) postOpen.stop.forEach((f) => f());
+    postOpen = null;
+  }
+
+  function renderPost() {
+    const cur = postOpen;
+    if (!cur) return;
+    const mine = !!user && cur.owner === user.uid;
+    const ownerCard = knownCard(cur.owner);
+    const ownerName = mine ? 'You' : talkName(ownerCard, cur.owner);
+    $('post-title').textContent = mine ? 'Your purchase' : `${ownerName}’s purchase`;
+    const box = $('post-body');
+    const e = cur.entry;
+    if (!e) {
+      box.replaceChildren(el('p', 'muted center', cur.state === 'loading' ? 'Loading…'
+        : cur.state === 'gone' ? (mine ? 'Friends can no longer see this purchase.' : `${ownerName} no longer shares this purchase.`)
+          : 'Could not load this. You may no longer be friends, or check your connection.'));
+      show($('post-form'), false);
+      return;
+    }
+    show($('post-form'), true);
+    $('post-text').placeholder = mine ? 'Answer your friends…' : 'Add a comment…';
+    const who = el('button', 'feed-head post-who');
+    const av = el('span', 'avatar');
+    avatarInto(av, ownerCard?.photo, ownerName);
+    who.append(av, el('span', null, `${ownerName} bought${e.date ? ` · ${prettyDate(e.date)}` : ''}`));
+    if (!mine) who.addEventListener('click', () => { const o = cur.owner; $('post').close(); openPerson(o); });
+    const product = el('div', 'post-product');
+    if (e.image) { const img = el('img', 'post-hero'); img.src = e.image; img.alt = ''; product.append(img); }
+    product.append(el('b', null, e.title || 'Something they bought'));
+    if (e.note) product.append(el('p', 'quote', `“${e.note}”`));
+    const href = shelfHref(e);
+    if (href) { const a = el('a', 'link-inline', 'See the product ↗'); a.href = href; a.target = '_blank'; a.rel = 'noopener'; product.append(a); }
+    const liked = !!user && cur.likes.includes(user.uid);
+    const likeBtn = el('button', liked ? 'btn small' : 'btn small ghost', liked ? '♥ Liked' : '♡ Like');
+    likeBtn.setAttribute('aria-pressed', liked ? 'true' : 'false');
+    likeBtn.addEventListener('click', () => setLiked(cur.owner, cur.item, !liked, e.title).catch(() => say($('post-error'), 'Could not save that. Check your connection.')));
+    let likedBy = 'Be the first to like it';
+    if (cur.likes.length) {
+      const names = cur.likes.slice(0, 2).map((u) => talkName(knownCard(u), u));
+      const rest = cur.likes.length - names.length;
+      likedBy = `Liked by ${rest > 0 ? `${names.join(', ')} and ${rest} more` : names.join(' and ')}`;
+    }
+    const actions = el('div', 'post-actions');
+    actions.append(likeBtn, el('span', 'muted small', likedBy));
+    const h = el('h3', 'post-h', cur.comments.length ? `Comments (${cur.comments.length})` : 'Comments');
+    const list = el('div', 'post-comments');
+    if (!cur.comments.length) list.append(el('p', 'muted small', mine ? 'When friends comment, you get an alert.' : `Ask ${ownerName} about it, or say what you think.`));
+    cur.comments.forEach((c) => {
+      const cc = knownCard(c.uid);
+      const name = talkName(cc, c.uid);
+      const row = el('div', 'comment');
+      const cav = el('span', 'avatar');
+      avatarInto(cav, cc?.photo, name);
+      const body = el('div', 'comment-body');
+      const top = el('div', 'comment-top');
+      top.append(el('b', null, name));
+      if (c.uid === cur.owner) top.append(el('span', 'tag', 'bought it'));
+      top.append(el('span', 'muted', shortAgo(c.at)));
+      body.append(top, el('p', null, c.text));
+      const tools = el('span', 'comment-tools');
+      if (user && (c.uid === user.uid || mine)) {
+        const del = el('button', 'link danger', 'Delete');
+        del.addEventListener('click', () => {
+          if (!confirm('Delete this comment?')) return;
+          deleteComment(cur.owner, cur.item, c, cur.comments).catch(() => say($('post-error'), 'Could not delete it. Try again.'));
+        });
+        tools.append(del);
+      }
+      if (user && c.uid !== user.uid) {
+        const rep = el('a', 'link', 'Report');
+        rep.href = `mailto:${SUPPORT}?subject=${encodeURIComponent(`Report iBought comment by ${name}`)}&body=${encodeURIComponent(`Writer: ${name}\nAccount: ${c.uid}\nComment: ${c.text}\n\nWhat is wrong:\n`)}`;
+        tools.append(rep);
+      }
+      body.append(tools);
+      row.append(cav, body);
+      list.append(row);
+    });
+    box.replaceChildren(who, product, actions, h, list);
+  }
+  $('post').addEventListener('close', closePostWatch);
+  $('post-form').addEventListener('submit', async (ev) => {
+    ev.preventDefault();
+    const cur = postOpen;
+    const text = $('post-text').value;
+    if (!cur || !cur.entry || !text.trim()) return;
+    if (commentBlocked(text)) return say($('post-error'), 'Please reword that: iBought does not post slurs or abuse, even between friends.');
+    say($('post-error'), '');
+    $('post-send').disabled = true;
+    try {
+      await addComment(cur.owner, cur.item, text, cur.entry.title, cur.comments);
+      $('post-text').value = '';
+      setTimeout(() => { const l = $('post-body'); l.lastElementChild?.lastElementChild?.scrollIntoView({ block: 'nearest' }); }, 250);
+    } catch {
+      say($('post-error'), 'Could not post that. Check your connection. If you are no longer friends, you cannot comment.');
+    }
+    $('post-send').disabled = false;
+  });
+
+  // Alerts inbox: live while signed in. Unread = newer than the "seen up to"
+  // time, kept in this browser AND in the account (users/{uid}.activitySeen).
+  let inbox = { uid: null, items: [], seen: 0, stop: null };
+  const unreadCount = () => inbox.items.filter((a) => a.at > inbox.seen).length;
+  function startInbox(uid) {
+    stopInbox();
+    inbox = { uid, items: [], seen: Number(store.get(`ib-activity-seen-${uid}`, 0)) || 0, stop: null };
+    getDoc(doc(db, 'users', uid)).then((s) => {
+      const remote = Number(s.data()?.activitySeen) || 0;
+      if (inbox.uid === uid && remote > inbox.seen) { inbox.seen = remote; renderAlertsBadge(); }
+    }).catch(() => {});
+    inbox.stop = onSnapshot(
+      query(collection(db, 'users', uid, 'activity'), orderBy('at', 'desc'), limit(100)),
+      (snap) => {
+        inbox.items = snap.docs.map((d) => {
+          const x = d.data();
+          return {
+            id: d.id, from: String(x.from || ''), kind: x.kind === 'like' || x.kind === 'reply' ? x.kind : 'comment',
+            owner: String(x.owner || ''), item: String(x.item || ''), title: String(x.title || ''), text: String(x.text || ''),
+            at: msOf(x.at) || Date.now(),
+          };
+        });
+        Promise.all(inbox.items.map((a) => cardOf(a.from))).then(() => $('alerts').open && renderAlerts());
+        renderAlertsBadge();
+        if ($('alerts').open) { renderAlerts(); markInboxSeen(); }
+      },
+      () => {},
+    );
+  }
+  function stopInbox() {
+    if (inbox.stop) inbox.stop();
+    inbox = { uid: null, items: [], seen: 0, stop: null };
+    renderAlertsBadge();
+  }
+  async function markInboxSeen() {
+    const newest = inbox.items[0]?.at || 0;
+    if (!user || newest <= inbox.seen) return;
+    inbox.seen = newest;
+    store.set(`ib-activity-seen-${user.uid}`, newest);
+    renderAlertsBadge();
+    await setDoc(doc(db, 'users', user.uid), { activitySeen: newest }, { merge: true }).catch(() => {});
+  }
+  function renderAlertsBadge() {
+    const n = unreadCount();
+    const text = n ? (n > 9 ? '9+' : String(n)) : '';
+    say($('alerts-count'), text);
+    say($('feed-tab-count'), text);
+    $('alerts-btn').setAttribute('aria-label', n ? `Alerts, ${n} new` : 'Alerts');
+  }
+  let alertsSeenAtOpen = 0;
+  function renderAlerts() {
+    $('alerts-rows').replaceChildren(...inbox.items.map((a) => {
+      const c = knownCard(a.from);
+      const name = talkName(c, a.from);
+      const what = a.title ? `“${clip(a.title, 60)}”` : 'your purchase';
+      const line = a.kind === 'like' ? `liked your ${what}` : a.kind === 'comment' ? `commented on your ${what}` : `answered on ${what}`;
+      const row = el('div', a.at > alertsSeenAtOpen ? 'row alert-row unread' : 'row alert-row');
+      const open = el('button', 'alert-main');
+      const av = el('span', 'avatar');
+      avatarInto(av, c?.photo, name);
+      const body = el('div', 'row-text');
+      const top = el('span', null);
+      top.append(el('b', null, name), document.createTextNode(` ${line}`));
+      body.append(top);
+      if (a.text) body.append(el('small', 'quote', a.text));
+      body.append(el('small', null, `${a.kind === 'like' ? '♥' : '💬'} ${shortAgo(a.at)}`));
+      open.append(av, body);
+      open.addEventListener('click', () => { $('alerts').close(); openPost(a.owner, a.item); });
+      const x = el('button', 'link', 'Remove');
+      x.setAttribute('aria-label', 'Remove this alert');
+      x.addEventListener('click', () => {
+        inbox.items = inbox.items.filter((i) => i.id !== a.id);
+        renderAlerts();
+        renderAlertsBadge();
+        deleteDoc(doc(db, 'users', user.uid, 'activity', a.id)).catch(() => {});
+      });
+      row.append(open, x);
+      return row;
+    }));
+    show($('alerts-empty'), !inbox.items.length);
+  }
+  $('alerts-btn').addEventListener('click', () => {
+    alertsSeenAtOpen = inbox.seen;
+    renderAlerts();
+    $('alerts').showModal();
+    markInboxSeen();
+  });
+
+  /** Account deletion: my likes and comments on friends' purchases, and my alerts. */
+  async function deletePostsData(uid) {
+    const [likes, comments, acts] = await Promise.all([
+      getDocs(query(collectionGroup(db, 'likes'), where('uid', '==', uid))).catch(() => null),
+      getDocs(query(collectionGroup(db, 'comments'), where('uid', '==', uid))).catch(() => null),
+      getDocs(collection(db, 'users', uid, 'activity')).catch(() => null),
+    ]);
+    const refs = [...(likes?.docs || []), ...(comments?.docs || []), ...(acts?.docs || [])].map((d) => d.ref);
+    for (let i = 0; i < refs.length; i += 20) await Promise.all(refs.slice(i, i + 20).map((r) => deleteDoc(r).catch(() => {})));
+  }
+  /** Likes and comments under one of my shared items. */
+  async function deleteItemTalk(owner, item) {
+    const [likes, comments] = await Promise.all([
+      getDocs(collection(db, 'shelves', owner, 'items', item, 'likes')).catch(() => null),
+      getDocs(collection(db, 'shelves', owner, 'items', item, 'comments')).catch(() => null),
+    ]);
+    await Promise.all([...(likes?.docs || []), ...(comments?.docs || [])].map((d) => deleteDoc(d.ref).catch(() => {})));
   }
 
   // -------------------------------------------------------------- community
@@ -1070,9 +1472,10 @@ function start() {
   });
 
   // ------------------------------------------------------------------- feed
-  function feedRow({ image, title, sub, note, href, head, menu }) {
+  function feedRow({ image, title, sub, note, href, head, menu, onOpen, foot }) {
     const row = el('div', 'row feed-row');
-    const main = el(href ? 'a' : 'div', 'feed-main');
+    const main = el(href ? 'a' : onOpen ? 'button' : 'div', 'feed-main');
+    if (onOpen) main.addEventListener('click', onOpen);
     if (href) {
       main.href = href;
       main.target = '_blank';
@@ -1085,9 +1488,11 @@ function start() {
     if (note) body.append(el('small', 'quote', `“${note}”`));
     if (sub) body.append(el('small', null, sub));
     main.append(thumb, body);
-    if (head) {
+    if (head || foot) {
       const wrap = el('div', 'feed-wrap');
-      wrap.append(head, main);
+      if (head) wrap.append(head);
+      wrap.append(main);
+      if (foot) wrap.append(foot);
       row.append(wrap);
     } else row.append(main);
     if (menu) row.append(menu);
@@ -1161,7 +1566,8 @@ function start() {
         avatarInto(av, person.photo, personName(person));
         head.append(av, el('span', null, `${personName(person)} bought${item.date ? ` · ${prettyDate(item.date)}` : ''}`));
         head.addEventListener('click', () => openPerson(person.uid));
-        return feedRow({ image: item.image, title: shortTitle(item.title) || 'Something they bought', note: item.note, href: shelfHref(item), head });
+        const open = () => openPost(person.uid, item.id);
+        return feedRow({ image: item.image, title: shortTitle(item.title) || 'Something they bought', note: item.note, onOpen: open, head, foot: postBar(person.uid, item.id, item.title, open) });
       }
       const head = el('button', 'feed-head');
       const av = el('span', 'avatar');
@@ -1295,13 +1701,17 @@ function start() {
     $('person-sub').textContent = cur.items.length
       ? `${cur.items.length}${cur.more ? '+' : ''} purchase${cur.items.length === 1 ? '' : 's'} they share with friends`
       : 'Purchases they share with friends';
-    $('person-rows').replaceChildren(...list.map((i) => feedRow({
-      image: i.image,
-      title: shortTitle(i.title) || 'Something they bought',
-      note: i.note,
-      sub: i.date ? `Bought ${prettyDate(i.date)}` : null,
-      href: shelfHref(i),
-    })));
+    $('person-rows').replaceChildren(...list.map((i) => {
+      const open = () => { const o = cur.uid; $('person').close(); openPost(o, i.id); };
+      return feedRow({
+        image: i.image,
+        title: shortTitle(i.title) || 'Something they bought',
+        note: i.note,
+        sub: i.date ? `Bought ${prettyDate(i.date)}` : null,
+        onOpen: open,
+        foot: postBar(cur.uid, i.id, i.title, open),
+      });
+    }));
     const empty = cur.loading && !cur.items.length ? 'Loading…'
       : cur.error ? 'Could not load. You may no longer be friends, or check your connection.'
         : !cur.items.length ? `${personName(cur.person)} isn’t sharing purchases yet.`
@@ -1377,6 +1787,25 @@ function start() {
     show($('item-toggles'), !!p.asin || shelf.on);
     const vis = friendsVisibility(p, shelf);
     $('item-friends').checked = vis.visible;
+    // Friends' likes and comments on this purchase (only while friends can see it).
+    const talkId = shelf.on && vis.visible ? shelfDocId(p.id) : null;
+    show($('item-talk'), !!talkId);
+    if (talkId) {
+      const key = statsKey(user.uid, talkId);
+      const drawTalk = () => {
+        if (openId !== p.id) return;
+        const st = statsCache.get(key)?.stats;
+        const n = st ? st.likes.length : 0;
+        const c = st ? st.comments : 0;
+        const parts = [n ? `${n} ${n === 1 ? 'like' : 'likes'}` : '', c ? `${c} ${c === 1 ? 'comment' : 'comments'}` : ''].filter(Boolean);
+        $('item-talk-hint').textContent = parts.length ? parts.join(' · ') : 'None yet. Open to see what friends see.';
+      };
+      if (!statsWaiters.has(key)) statsWaiters.set(key, new Set());
+      statsWaiters.get(key).add(drawTalk);
+      drawTalk();
+      loadStats(user.uid, talkId);
+      $('item-talk').onclick = () => { $('item').close(); openPost(user.uid, talkId); };
+    }
     $('item-friends-hint').textContent = {
       shown: 'Your friends can see it',
       hidden: 'You hid it from friends',
@@ -1778,6 +2207,8 @@ function start() {
       else await reauthenticateWithPopup(user, new GoogleAuthProvider());
       if (unsubscribe) { unsubscribe(); unsubscribe = null; }
       const uid = user.uid;
+      // My likes, comments and alerts first (finding them needs no friendship).
+      await deletePostsData(uid).catch(() => {});
       // Friends both ways, requests, card, friend code, and what friends could see.
       await deletePeopleData(uid).catch(() => {});
       // Public page and the records that carry this account's share key.

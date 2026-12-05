@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/app/manifest.webmanifest">
 <link rel="stylesheet" href="/style.css">
-<link rel="stylesheet" href="/app/app.css?v=3">
+<link rel="stylesheet" href="/app/app.css?v=4">
 </head>
 <body>
 <header class="site">
@@ -58,7 +58,7 @@
   <nav id="apptabs" class="apptabs" hidden>
     <button class="apptab on" data-view="list">Purchases</button>
     <button class="apptab" data-view="shared">Shared</button>
-    <button class="apptab" data-view="feed">Feed</button>
+    <button class="apptab" data-view="feed">Feed<span class="count-badge" id="feed-tab-count" hidden></span></button>
     <button class="apptab" data-view="me">Account</button>
   </nav>
 
@@ -98,7 +98,10 @@
   <section id="view-feed" class="view" hidden>
     <div class="toolbar">
       <h1>Feed</h1>
-      <button class="btn small ghost" id="feed-refresh">Refresh</button>
+      <span class="toolbar-end">
+        <button class="bell" id="alerts-btn" aria-label="Alerts">🔔<span class="count-badge" id="alerts-count" hidden></span></button>
+        <button class="btn small ghost" id="feed-refresh">Refresh</button>
+      </span>
     </div>
     <div class="tabs feed-tabs" role="tablist">
       <button class="tab on" data-feed="friends" role="tab">Friends</button>
@@ -250,6 +253,7 @@
   <div class="toggles" id="item-toggles">
     <label class="switch-row" id="item-pick-row"><span><b>Show on my picks page</b><small id="pick-hint"></small></span><input type="checkbox" id="item-pick" role="switch"></label>
     <label class="switch-row" id="item-friends-row" hidden><span><b>Friends can see this</b><small id="item-friends-hint"></small></span><input type="checkbox" id="item-friends" role="switch"></label>
+    <button class="switch-row talk-row" id="item-talk" type="button" hidden><span><b>Friends’ likes and comments</b><small id="item-talk-hint"></small></span><span class="chev">›</span></button>
     <label class="switch-row" id="item-community-row"><span><b>Share with the community</b><small>Anonymous: everyone sees the product, never your name, photo or note</small></span><input type="checkbox" id="item-community" role="switch"></label>
   </div>
   <div class="actions">
@@ -312,6 +316,26 @@
   <button class="btn ghost" id="person-more" hidden>Load more</button>
 </dialog>
 
+<!-- One shared purchase: likes and comments -->
+<dialog id="post">
+  <div class="dialog-head"><button class="link" data-close>Close</button><span class="muted small" id="post-title"></span></div>
+  <div id="post-body" class="post-body"></div>
+  <form id="post-form" class="post-form" hidden>
+    <textarea id="post-text" rows="2" maxlength="500" placeholder="Add a comment…" data-1p-ignore data-lpignore="true"></textarea>
+    <button class="btn small" id="post-send" type="submit">Post</button>
+  </form>
+  <p class="msg error" id="post-error" hidden></p>
+</dialog>
+
+<!-- Alerts -->
+<dialog id="alerts">
+  <div class="dialog-head"><button class="link" data-close>Close</button></div>
+  <h2>Alerts</h2>
+  <p class="muted small">Friends who liked or commented on a purchase you share, and answers on purchases you commented on.</p>
+  <div id="alerts-rows" class="rows single"></div>
+  <p class="muted center" id="alerts-empty" hidden>No alerts yet.</p>
+</dialog>
+
 <!-- Badges -->
 <dialog id="badges">
   <div class="dialog-head"><button class="link" data-close>Close</button></div>
@@ -334,6 +358,6 @@
   </div>
 </footer>
 
-<script type="module" src="/app/app.js?v=3"></script>
+<script type="module" src="/app/app.js?v=4"></script>
 </body>
 </html>
