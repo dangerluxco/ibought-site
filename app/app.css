@@ -164,3 +164,14 @@ label.check input { margin-top: 3px; width: 18px; height: 18px; flex: none; acce
   .apptab { font-size: 14px; padding: 9px 2px; }
   .actions.two { grid-template-columns: 1fr; }
 }
+
+/* ---- v3: mutual friends + what friends see ---- */
+.people { display: flex; flex-direction: column; gap: 8px; margin: 6px 0 12px; }
+.person-row { display: flex; align-items: center; gap: 10px; background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 10px 12px; }
+.person-row .pname { flex: 1; min-width: 0; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.person-row .pname small { display: block; color: var(--dim); font-weight: 400; font-size: 12px; }
+.person-row .btn.small { padding: 6px 12px; }
+#review-search, #person-search { width: 100%; margin: 8px 0; }
+.vis-btn { flex: none; border: 1px solid var(--line); background: var(--bg); color: var(--ink); border-radius: 999px; padding: 6px 12px; font-weight: 700; font-size: 13px; cursor: pointer; }
+.vis-btn.shown { border-color: var(--coral); color: var(--coral-deep); }
+.row small.why { color: var(--dim); }

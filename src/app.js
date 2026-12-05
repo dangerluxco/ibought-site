@@ -5,7 +5,9 @@
 //   users/{uid}/purchases/{id}  Purchase fields + updatedAt (ms) + deleted
 // Every write sets updatedAt = now; the newer edit wins on every device.
 // A removed item stays as a { deleted: true } marker so phones drop it too.
-// Ports of ibought-app/services/{social,friends,community}.ts: keep in step.
+// Ports of ibought-app/services/{social,friends,community,people,shelf}.ts: keep in step.
+// Friends (mutual, both said yes) see the purchases the owner allows: a copy
+// of only those items in shelves/{uid}/items (utils/privacy.ts decides which).
 // Rules: ibought-app/firestore.rules. Bundled by `npm run build` into app/app.js (committed).
 import { initializeApp } from 'firebase/app';
 import {
@@ -24,6 +26,7 @@ import {
   signOut,
 } from 'firebase/auth';
 import {
+  arrayUnion,
   collection,
   deleteDoc,
   doc,
@@ -37,6 +40,7 @@ import {
   query,
   serverTimestamp,
   setDoc,
+  startAfter,
   where,
   writeBatch,
 } from 'firebase/firestore';
@@ -56,6 +60,7 @@ import {
 import { computeBadges, nextBadge, remaining } from './generated/badges.js';
 import { parseOrderHistoryCsv } from './generated/csv.js';
 import { temuProductUrl, temuShareUrl } from './generated/temu.js';
+import { SHELF_OFF, friendsVisibility, shelfDocId, shelfItem, shelfSig } from './generated/privacy.js';
 
 // Dan's wording; must match SHARE_LEAD in ibought-app/services/share.ts.
 const SHARE_LEAD = 'Check out what iBought Online! I highly recommend it:';
@@ -63,6 +68,8 @@ const SUPPORT = 'support@ibought.online';
 const BATCH = 400;
 const MAX_PICKS = 60;
 const MAX_FRIENDS = 50;
+const MAX_PEOPLE = 200;
+const SHELF_PAGE = 60;
 
 const $ = (id) => document.getElementById(id);
 const show = (el, on = true) => { el.hidden = !on; };
@@ -188,6 +195,13 @@ function start() {
   let community = { items: [], loaded: false, error: false };
   let hidden = store.get('ib-community-hidden', []);
   let feedMode = 'friends';
+  let shelf = { ...SHELF_OFF }; // users/{uid}.shelf
+  let shelfLoaded = false;
+  let itemsReady = false; // a server (not cache) copy of the list has arrived
+  const EMPTY_PEOPLE = { friends: [], incoming: [], outgoing: [], loaded: false, error: false };
+  let people = { ...EMPTY_PEOPLE };
+  let friendRecent = {}; // uid -> newest shared purchases
+  let pendingInviteRequest = null; // invite code to turn into a friend request once the card exists
 
   const col = () => collection(db, 'users', user.uid, 'purchases');
   const ref = (id) => doc(db, 'users', user.uid, 'purchases', id);
@@ -228,6 +242,8 @@ function start() {
   async function recordInvite(uid) {
     const k = typedInvite();
     if (!k) return;
+    // Joining with an invite also asks the inviter to be friends (they still say yes or no).
+    pendingInviteRequest = k;
     await setDoc(doc(db, 'joins', uid), { k, at: serverTimestamp() }).catch(() => {});
     try { localStorage.removeItem('ib-invite'); } catch { /* private window */ }
   }
@@ -293,6 +309,11 @@ function start() {
     items = new Map();
     social = { ...EMPTY_SOCIAL };
     friends = {};
+    shelf = { ...SHELF_OFF };
+    shelfLoaded = false;
+    itemsReady = false;
+    people = { ...EMPTY_PEOPLE };
+    friendRecent = {};
     show($('auth'), !u);
     show($('apptabs'), !!u);
     show($('signout'), !!u);
@@ -305,6 +326,7 @@ function start() {
     setDoc(doc(db, 'users', u.uid), { email: u.email || null }, { merge: true }).catch(() => {});
     listen();
     refreshSocial().catch(() => {});
+    refreshPeople().catch(() => {});
   });
 
   // ------------------------------------------------------------------ views
@@ -329,6 +351,7 @@ function start() {
     if (view === 'shared') renderShared();
     if (view === 'feed') renderFeed();
     if (view === 'me') renderMe();
+    if ($('review').open) renderReview();
   }
 
   // The live list. If the connection or permission check fails (it can for a
@@ -344,6 +367,8 @@ function start() {
           const p = d.data();
           if (!p.deleted && p.title) items.set(d.id, { ...p, id: d.id });
         });
+        if (!snap.metadata.fromCache) itemsReady = true;
+        publishShelfSoon();
         renderView();
         if (openId) (items.has(openId) ? fillItem(false) : $('item').close());
       },
@@ -380,8 +405,17 @@ function start() {
       tag: cleanTag(data.tag),
       following: Array.isArray(data.following) ? data.following.filter((h) => typeof h === 'string' && /^[a-z0-9_]{3,20}$/.test(h)).slice(0, MAX_FRIENDS) : [],
     };
+    shelf = cleanShelf(data.shelf);
+    shelfLoaded = true;
     fillPageForm();
     renderView();
+    publishShelfSoon();
+    await syncCard().catch(() => {});
+    if (pendingInviteRequest) {
+      const code = pendingInviteRequest;
+      pendingInviteRequest = null;
+      await sendFriendRequest(code).catch(() => {});
+    }
     await refreshCounts();
   }
 
@@ -520,6 +554,288 @@ function start() {
     } else node.textContent = ((name || '?').trim()[0] || '?').toUpperCase();
   }
 
+  // ------------------------------------------------------------------ shelf
+  // What friends may see (port of ibought-app/services/shelf.ts).
+  const cleanShelf = (v) => ({ on: v?.on === true, holdNew: v?.holdNew === true, since: typeof v?.since === 'number' ? v.since : 0 });
+
+  async function saveShelfSettings(change) {
+    const next = { ...shelf, ...change };
+    if (change.on && !shelf.on) next.since = Date.now();
+    await setDoc(doc(db, 'users', user.uid), { shelf: next }, { merge: true });
+    shelf = next;
+    shelfLoaded = true;
+    await publishShelf();
+  }
+
+  async function loadPublished(uid) {
+    const cached = store.get(`ib-shelf-published-${uid}`, null);
+    if (cached && typeof cached === 'object') return cached;
+    // First time in this browser: ask the account what is already there.
+    const snap = await getDocs(collection(db, 'shelves', uid, 'items'));
+    const out = {};
+    snap.forEach((d) => { out[d.id] = shelfSig(d.data()); });
+    return out;
+  }
+
+  let shelfRunning = null;
+  let shelfAgain = false;
+  function publishShelf() {
+    if (shelfRunning) { shelfAgain = true; return shelfRunning; }
+    shelfRunning = publishShelfOnce().finally(() => {
+      shelfRunning = null;
+      if (shelfAgain) { shelfAgain = false; publishShelf().catch(() => {}); }
+    });
+    return shelfRunning;
+  }
+  let shelfTimer = null;
+  function publishShelfSoon() {
+    clearTimeout(shelfTimer);
+    shelfTimer = setTimeout(() => publishShelf().catch(() => {}), 2000);
+  }
+
+  async function publishShelfOnce() {
+    // Never decide from a half-loaded list: that would take items away from friends.
+    if (!user || !shelfLoaded || !itemsReady) return;
+    const uid = user.uid;
+    const published = await loadPublished(uid);
+    const wanted = new Map();
+    if (shelf.on) {
+      for (const p of items.values()) {
+        const id = shelfDocId(p.id);
+        if (id && friendsVisibility(p, shelf).visible) wanted.set(id, shelfItem(p));
+      }
+    }
+    const ops = [];
+    wanted.forEach((item, id) => { if (published[id] !== shelfSig(item)) ops.push({ id, item }); });
+    Object.keys(published).forEach((id) => { if (!wanted.has(id)) ops.push({ id, item: null }); });
+    const next = { ...published };
+    for (let i = 0; i < ops.length; i += BATCH) {
+      if (!user || user.uid !== uid) return;
+      const batch = writeBatch(db);
+      const chunk = ops.slice(i, i + BATCH);
+      chunk.forEach(({ id, item }) => {
+        const r = doc(db, 'shelves', uid, 'items', id);
+        if (item) batch.set(r, item); else batch.delete(r);
+      });
+      await batch.commit();
+      chunk.forEach(({ id, item }) => { if (item) next[id] = shelfSig(item); else delete next[id]; });
+      store.set(`ib-shelf-published-${uid}`, next);
+    }
+    store.set(`ib-shelf-published-${uid}`, next);
+  }
+
+  async function setFriendsMany(ids, value) {
+    const now = Date.now();
+    const changed = ids.filter((id) => (items.get(id)?.friends ?? null) !== value);
+    for (let i = 0; i < changed.length; i += BATCH) {
+      const batch = writeBatch(db);
+      changed.slice(i, i + BATCH).forEach((id) => batch.set(ref(id), { id, friends: value, updatedAt: now }, { merge: true }));
+      await batch.commit();
+    }
+  }
+
+  // ----------------------------------------------------------------- people
+  // Friends who said yes (port of ibought-app/services/people.ts).
+  const msOf = (v) => (typeof v === 'number' ? v : v && typeof v.toMillis === 'function' ? v.toMillis() : 0);
+  const personName = (p) => p.name || 'An iBought friend';
+
+  async function card(uid) {
+    try {
+      const d = (await getDoc(doc(db, 'cards', uid))).data() || {};
+      return { uid, name: typeof d.name === 'string' ? d.name.slice(0, 40) : '', photo: safePhoto(d.photo) };
+    } catch {
+      return { uid, name: '', photo: null };
+    }
+  }
+
+  /** Name + photo friends see; the friend code record. Writes only on change. */
+  async function syncCard() {
+    if (!user) return;
+    const name = senderName() || '';
+    const sig = JSON.stringify([user.uid, name, social.photo, social.shareKey]);
+    if (store.get('ib-card-sig', null) === sig) return;
+    await setDoc(doc(db, 'cards', user.uid), { name, photo: safePhoto(social.photo), at: Date.now() });
+    if (social.shareKey) {
+      const code = await getDoc(doc(db, 'codes', social.shareKey)).catch(() => null);
+      if (!code?.exists()) await setDoc(doc(db, 'codes', social.shareKey), { uid: user.uid });
+    }
+    store.set('ib-card-sig', sig);
+  }
+
+  async function refreshPeople() {
+    if (!user) return;
+    const uid = user.uid;
+    try {
+      const [mine, inc, out] = await Promise.all([
+        getDocs(collection(db, 'users', uid, 'friends')),
+        getDocs(query(collection(db, 'requests'), where('to', '==', uid))),
+        getDocs(query(collection(db, 'requests'), where('from', '==', uid))),
+      ]);
+      const friendIds = mine.docs.map((d) => ({ uid: d.id, since: msOf(d.data().at) }));
+      const incIds = inc.docs.map((d) => ({ uid: String(d.data().from), at: msOf(d.data().at) }));
+      const outIds = out.docs.map((d) => ({ uid: String(d.data().to), at: msOf(d.data().at) }));
+      const all = [...new Set([...friendIds, ...incIds, ...outIds].map((x) => x.uid))];
+      const cards = new Map((await Promise.all(all.map(card))).map((c) => [c.uid, c]));
+      const of = (id) => cards.get(id) || { uid: id, name: '', photo: null };
+      const friendSet = new Set(friendIds.map((f) => f.uid));
+      if (!user || user.uid !== uid) return;
+      people = {
+        friends: friendIds.map((f) => ({ ...of(f.uid), since: f.since })).sort((a, b) => personName(a).localeCompare(personName(b))),
+        incoming: incIds.filter((r) => !friendSet.has(r.uid)).map((r) => ({ ...of(r.uid), at: r.at })).sort((a, b) => b.at - a.at),
+        outgoing: outIds.filter((r) => !friendSet.has(r.uid)).map((r) => ({ ...of(r.uid), at: r.at })).sort((a, b) => b.at - a.at),
+        loaded: true,
+        error: false,
+      };
+    } catch {
+      people = { ...people, loaded: true, error: true };
+    }
+    if (view === 'feed') renderFeed();
+  }
+
+  const REQUEST_WHY = {
+    invalid: 'A friend code has 10 letters and numbers, like ABCDE-FGHIJ.',
+    missing: 'No one has that code. Check it with your friend (they may need to open iBought once to switch it on).',
+    self: 'That is your own code.',
+    already: 'You are already friends.',
+    pending: 'Request already sent. Waiting for them to say yes.',
+    full: `You have the most friends iBought allows (${MAX_PEOPLE}).`,
+    blocked: 'That request could not be sent.',
+    offline: 'Could not reach iBought. Check your connection and try again.',
+    signedOut: 'Sign in first.',
+  };
+
+  async function sendFriendRequest(raw) {
+    if (!user) return { ok: false, reason: 'signedOut' };
+    const fromLink = String(raw).match(/\/i\/?#([A-Za-z0-9]{10})/);
+    const code = (fromLink ? fromLink[1] : String(raw)).toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (!/^[a-z0-9]{10}$/.test(code)) return { ok: false, reason: 'invalid' };
+    let to;
+    try {
+      const snap = await getDoc(doc(db, 'codes', code));
+      if (!snap.exists()) return { ok: false, reason: 'missing' };
+      to = String(snap.data().uid);
+    } catch {
+      return { ok: false, reason: 'offline' };
+    }
+    return requestByUid(to);
+  }
+
+  async function requestByUid(to) {
+    if (to === user.uid) return { ok: false, reason: 'self' };
+    await refreshPeople();
+    const person = await card(to);
+    if (people.friends.some((f) => f.uid === to)) return { ok: false, reason: 'already' };
+    if (people.outgoing.some((r) => r.uid === to)) return { ok: false, reason: 'pending' };
+    // They already asked us: saying yes is what the user meant.
+    if (people.incoming.some((r) => r.uid === to)) {
+      await acceptRequest(to);
+      return { ok: true, accepted: true, person };
+    }
+    if (people.friends.length >= MAX_PEOPLE) return { ok: false, reason: 'full' };
+    try {
+      await setDoc(doc(db, 'requests', `${to}_${user.uid}`), { from: user.uid, to, at: serverTimestamp() });
+    } catch (e) {
+      return { ok: false, reason: e && e.code === 'permission-denied' ? 'blocked' : 'offline' };
+    }
+    await refreshPeople();
+    return { ok: true, person };
+  }
+
+  async function acceptRequest(from) {
+    const batch = writeBatch(db);
+    batch.set(doc(db, 'users', user.uid, 'friends', from), { at: serverTimestamp() });
+    batch.set(doc(db, 'users', from, 'friends', user.uid), { at: serverTimestamp() });
+    batch.delete(doc(db, 'requests', `${user.uid}_${from}`));
+    await batch.commit();
+    await refreshPeople();
+  }
+  async function declineRequest(from) {
+    await deleteDoc(doc(db, 'requests', `${user.uid}_${from}`));
+    await refreshPeople();
+  }
+  async function cancelRequest(to) {
+    await deleteDoc(doc(db, 'requests', `${to}_${user.uid}`));
+    await refreshPeople();
+  }
+  /** Ends it both ways: neither sees the other's purchases any more. */
+  async function unfriend(uid) {
+    const batch = writeBatch(db);
+    batch.delete(doc(db, 'users', user.uid, 'friends', uid));
+    batch.delete(doc(db, 'users', uid, 'friends', user.uid));
+    await batch.commit();
+    delete friendRecent[uid];
+    await refreshPeople();
+  }
+  /** Unfriend, drop any request, and refuse their future requests. */
+  async function blockPerson(uid) {
+    await setDoc(doc(db, 'users', user.uid), { blocked: arrayUnion(uid) }, { merge: true });
+    // One at a time: deleting a request that does not exist is refused by the rules.
+    await Promise.all([
+      doc(db, 'users', user.uid, 'friends', uid),
+      doc(db, 'users', uid, 'friends', user.uid),
+      doc(db, 'requests', `${user.uid}_${uid}`),
+      doc(db, 'requests', `${uid}_${user.uid}`),
+    ].map((r) => deleteDoc(r).catch(() => {})));
+    delete friendRecent[uid];
+    await refreshPeople();
+  }
+
+  /** Account deletion: friendships both ways, requests, card, code, shared purchases. */
+  async function deletePeopleData(uid) {
+    const mine = await getDocs(collection(db, 'users', uid, 'friends')).catch(() => null);
+    const inc = await getDocs(query(collection(db, 'requests'), where('to', '==', uid))).catch(() => null);
+    const out = await getDocs(query(collection(db, 'requests'), where('from', '==', uid))).catch(() => null);
+    const refs = [];
+    mine?.docs.forEach((d) => { refs.push(doc(db, 'users', uid, 'friends', d.id)); refs.push(doc(db, 'users', d.id, 'friends', uid)); });
+    inc?.docs.forEach((d) => refs.push(d.ref));
+    out?.docs.forEach((d) => refs.push(d.ref));
+    refs.push(doc(db, 'cards', uid));
+    for (let i = 0; i < refs.length; i += BATCH) {
+      const batch = writeBatch(db);
+      refs.slice(i, i + BATCH).forEach((r) => batch.delete(r));
+      await batch.commit().catch(() => {});
+    }
+    // Separately: its rule reads the document, so a missing one would sink a batch.
+    if (social.shareKey) await deleteDoc(doc(db, 'codes', social.shareKey)).catch(() => {});
+    const shelfSnap = await getDocs(collection(db, 'shelves', uid, 'items')).catch(() => null);
+    const docs = shelfSnap ? shelfSnap.docs : [];
+    for (let i = 0; i < docs.length; i += BATCH) {
+      const batch = writeBatch(db);
+      docs.slice(i, i + BATCH).forEach((d) => batch.delete(d.ref));
+      await batch.commit();
+    }
+    store.set(`ib-shelf-published-${uid}`, null);
+    store.set('ib-card-sig', null);
+  }
+
+  const toEntry = (id, d) => ({
+    id,
+    title: typeof d.title === 'string' ? d.title : '',
+    image: typeof d.image === 'string' && d.image.startsWith('https://') ? d.image : null,
+    date: typeof d.date === 'string' ? d.date : null,
+    asin: typeof d.asin === 'string' ? d.asin : null,
+    temuId: typeof d.temuId === 'string' ? d.temuId : null,
+    note: typeof d.note === 'string' ? d.note : '',
+    at: typeof d.at === 'number' ? d.at : 0,
+  });
+  async function loadFriendShelf(uid, cursor, size = SHELF_PAGE) {
+    const c = collection(db, 'shelves', uid, 'items');
+    const q = cursor ? query(c, orderBy('at', 'desc'), startAfter(cursor), limit(size)) : query(c, orderBy('at', 'desc'), limit(size));
+    const snap = await getDocs(q);
+    return { items: snap.docs.map((d) => toEntry(d.id, d.data())), more: snap.docs.length === size, cursor: snap.docs[snap.docs.length - 1] || null };
+  }
+  async function loadFriendRecent() {
+    const results = await Promise.all(people.friends.map((f) =>
+      loadFriendShelf(f.uid, null, 8).then((pg) => [f.uid, pg.items]).catch(() => [f.uid, friendRecent[f.uid] || []])));
+    friendRecent = Object.fromEntries(results);
+  }
+  /** Where a friend's purchase opens: our product page, with no share key or name (same as the phone's shelfItemUrl). */
+  function shelfHref(i) {
+    if (i.asin) return shareUrlFor(i.asin, i.title, i.image);
+    if (i.temuId) return temuShareUrl(i.temuId, i.title, i.image);
+    return null;
+  }
+
   // -------------------------------------------------------------- community
   async function postToCommunity(p) {
     const mine = doc(db, 'users', user.uid, 'posts', p.asin);
@@ -599,7 +915,11 @@ function start() {
   let feedLoading = null;
   function loadFeed() {
     if (!feedLoading) {
-      feedLoading = Promise.all([refreshFriends().catch(() => {}), refreshCommunity()]).finally(() => {
+      feedLoading = Promise.all([
+        refreshFriends().catch(() => {}),
+        refreshCommunity(),
+        refreshPeople().then(loadFriendRecent).catch(() => {}),
+      ]).finally(() => {
         feedLoading = null;
         renderView();
       });
@@ -752,10 +1072,12 @@ function start() {
   // ------------------------------------------------------------------- feed
   function feedRow({ image, title, sub, note, href, head, menu }) {
     const row = el('div', 'row feed-row');
-    const main = el('a', 'feed-main');
-    main.href = href;
-    main.target = '_blank';
-    main.rel = 'noopener';
+    const main = el(href ? 'a' : 'div', 'feed-main');
+    if (href) {
+      main.href = href;
+      main.target = '_blank';
+      main.rel = 'noopener';
+    }
     const thumb = image ? el('img', 'thumb') : el('div', 'thumb blank', '□');
     if (image) { thumb.src = image; thumb.alt = ''; thumb.loading = 'lazy'; }
     const body = el('div', 'row-text');
@@ -771,9 +1093,50 @@ function start() {
     if (menu) row.append(menu);
     return row;
   }
+  function personRow(p, buttons, sub) {
+    const row = el('div', 'person-row');
+    const av = el('span', 'avatar');
+    avatarInto(av, p.photo, personName(p));
+    const name = el('span', 'pname', personName(p));
+    if (sub) name.append(el('small', null, sub));
+    row.append(av, name);
+    buttons.forEach(([label, cls, fn]) => {
+      const b = el('button', `btn small ${cls}`.trim(), label);
+      b.addEventListener('click', async () => {
+        b.disabled = true;
+        try { await fn(); } catch { say($('request-error'), REQUEST_WHY.offline); } finally { b.disabled = false; }
+        renderFeed();
+      });
+      row.append(b);
+    });
+    return row;
+  }
+
+  function renderPeople() {
+    $('my-code').textContent = social.shareKey ? inviteCode(social.shareKey) : '…';
+    show($('incoming-box'), people.incoming.length > 0);
+    $('incoming').replaceChildren(...people.incoming.map((p) => personRow(p, [
+      ['Accept', '', () => acceptRequest(p.uid).then(loadFriendRecent)],
+      ['Decline', 'ghost', () => declineRequest(p.uid)],
+      ['Block', 'ghost danger', () => (confirm(`Block ${personName(p)}? They cannot send you requests again.`) ? blockPerson(p.uid) : null)],
+    ], 'Wants to be friends')));
+    show($('outgoing-box'), people.outgoing.length > 0);
+    $('outgoing').replaceChildren(...people.outgoing.map((p) => personRow(p, [['Cancel', 'ghost', () => cancelRequest(p.uid)]], 'Request sent')));
+    show($('people-box'), people.friends.length > 0);
+    $('people').replaceChildren(...people.friends.map((p) => {
+      const chip = el('button', 'friend-chip');
+      const av = el('span', 'avatar');
+      avatarInto(av, p.photo, personName(p));
+      chip.append(av, el('span', null, personName(p)));
+      chip.addEventListener('click', () => openPerson(p.uid));
+      return chip;
+    }));
+  }
+
   function renderFeed() {
     show($('feed-friends'), feedMode === 'friends');
     show($('feed-community'), feedMode === 'community');
+    renderPeople();
     // Friends you follow, as chips: tap for their page, Report or Remove.
     $('friend-chips').replaceChildren(...social.following.map((h) => {
       const f = friends[h];
@@ -787,10 +1150,19 @@ function start() {
     const posts = [];
     social.following.forEach((h) => {
       const f = friends[h];
-      if (f?.found) f.picks.forEach((pick) => posts.push({ friend: f, pick }));
+      if (f?.found) f.picks.forEach((pick) => posts.push({ friend: f, pick, at: pick.at }));
     });
-    posts.sort((a, b) => b.pick.at - a.pick.at);
-    $('friend-posts').replaceChildren(...posts.slice(0, 100).map(({ friend, pick }) => {
+    people.friends.forEach((p) => (friendRecent[p.uid] || []).forEach((item) => posts.push({ person: p, item, at: item.at })));
+    posts.sort((a, b) => b.at - a.at);
+    $('friend-posts').replaceChildren(...posts.slice(0, 100).map(({ friend, pick, person, item }) => {
+      if (person) {
+        const head = el('button', 'feed-head');
+        const av = el('span', 'avatar');
+        avatarInto(av, person.photo, personName(person));
+        head.append(av, el('span', null, `${personName(person)} bought${item.date ? ` · ${prettyDate(item.date)}` : ''}`));
+        head.addEventListener('click', () => openPerson(person.uid));
+        return feedRow({ image: item.image, title: shortTitle(item.title) || 'Something they bought', note: item.note, href: shelfHref(item), head });
+      }
       const head = el('button', 'feed-head');
       const av = el('span', 'avatar');
       avatarInto(av, friend.photo, friend.name || friend.handle);
@@ -799,9 +1171,9 @@ function start() {
       return feedRow({ image: amazonImg(pick.image), title: pick.title || 'Something they liked', note: pick.note, href: pickUrl(friend, pick), head });
     }));
     show($('friends-empty'), !posts.length);
-    $('friends-empty').textContent = social.following.length
-      ? 'When a friend adds an item to their picks page, it shows up here.'
-      : 'Follow a friend with their picks link, and the items they recommend show up here with their name.';
+    $('friends-empty').textContent = social.following.length || people.friends.length
+      ? 'When a friend shares their purchases or adds a pick, it shows up here.'
+      : 'Add a friend with their friend code. Once they say yes, what they bought and recommend shows up here with their name.';
 
     const list = community.items.filter((i) => !hidden.includes(i.asin));
     $('community-rows').replaceChildren(...list.map((item) => {
@@ -856,6 +1228,110 @@ function start() {
     location.href = `mailto:${SUPPORT}?subject=${encodeURIComponent(`Report picks page: ${h}`)}&body=${encodeURIComponent(`Page: ${picksUrl(h)}\n\nWhat is wrong with it:\n`)}`;
   });
 
+  $('request-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    say($('request-error'), ''); say($('request-notice'), '');
+    const raw = $('request-input').value;
+    if (!raw.trim()) return;
+    const r = await sendFriendRequest(raw).catch(() => ({ ok: false, reason: 'offline' }));
+    if (!r.ok) return say($('request-error'), REQUEST_WHY[r.reason] || REQUEST_WHY.offline);
+    $('request-input').value = '';
+    say($('request-notice'), r.accepted
+      ? `You and ${personName(r.person)} are now friends.`
+      : `Request sent to ${personName(r.person)}. You become friends when they say yes.`);
+    if (r.accepted) await loadFriendRecent().catch(() => {});
+    renderFeed();
+  });
+  const codeMessage = () => `Add me on iBought so we can see what each other bought. My friend code: ${inviteCode(social.shareKey)} ${inviteUrl(social.shareKey)}`;
+  $('code-share').addEventListener('click', async () => {
+    if (!social.shareKey) return;
+    if (typeof navigator.share === 'function') {
+      try { await navigator.share({ text: codeMessage() }); } catch { /* closed */ }
+    } else {
+      await navigator.clipboard.writeText(codeMessage());
+      say($('request-notice'), 'Copied. Paste it to a friend.');
+    }
+  });
+  $('code-copy').addEventListener('click', async () => {
+    if (!social.shareKey) return;
+    await navigator.clipboard.writeText(inviteCode(social.shareKey));
+    say($('request-notice'), 'Code copied.');
+  });
+
+  // A friend's shared purchases (mutual friends only; the rules enforce it).
+  let personOpen = null; // { uid, person, items, cursor, more, error, loading }
+  async function openPerson(uid) {
+    const person = people.friends.find((f) => f.uid === uid) || { uid, name: '', photo: null };
+    personOpen = { uid, person, items: [], cursor: null, more: false, error: false, loading: true };
+    $('person-search').value = '';
+    avatarInto($('person-avatar'), person.photo, personName(person));
+    $('person-name').textContent = personName(person);
+    renderPerson();
+    $('person').showModal();
+    await loadPersonPage();
+  }
+  async function loadPersonPage() {
+    const cur = personOpen;
+    if (!cur) return;
+    cur.loading = true;
+    renderPerson();
+    try {
+      const pg = await loadFriendShelf(cur.uid, cur.cursor);
+      if (personOpen !== cur) return;
+      cur.items = [...cur.items, ...pg.items];
+      cur.cursor = pg.cursor;
+      cur.more = pg.more;
+    } catch {
+      cur.error = true;
+    }
+    cur.loading = false;
+    renderPerson();
+  }
+  function renderPerson() {
+    const cur = personOpen;
+    if (!cur) return;
+    const q = $('person-search').value.trim().toLowerCase();
+    const list = q ? cur.items.filter((i) => i.title.toLowerCase().includes(q)) : cur.items;
+    $('person-sub').textContent = cur.items.length
+      ? `${cur.items.length}${cur.more ? '+' : ''} purchase${cur.items.length === 1 ? '' : 's'} they share with friends`
+      : 'Purchases they share with friends';
+    $('person-rows').replaceChildren(...list.map((i) => feedRow({
+      image: i.image,
+      title: shortTitle(i.title) || 'Something they bought',
+      note: i.note,
+      sub: i.date ? `Bought ${prettyDate(i.date)}` : null,
+      href: shelfHref(i),
+    })));
+    const empty = cur.loading && !cur.items.length ? 'Loading…'
+      : cur.error ? 'Could not load. You may no longer be friends, or check your connection.'
+        : !cur.items.length ? `${personName(cur.person)} isn’t sharing purchases yet.`
+          : !list.length ? 'Nothing matches.' : '';
+    say($('person-empty'), empty);
+    show($('person-more'), cur.more && !cur.loading);
+  }
+  $('person-search').addEventListener('input', renderPerson);
+  $('person-more').addEventListener('click', () => loadPersonPage());
+  $('person').addEventListener('close', () => { personOpen = null; });
+  $('person-remove').addEventListener('click', async () => {
+    const cur = personOpen;
+    if (!cur || !confirm(`Remove ${personName(cur.person)} as a friend? Neither of you will see the other’s purchases. They are not told.`)) return;
+    await unfriend(cur.uid).catch(() => {});
+    $('person').close();
+    renderFeed();
+  });
+  $('person-block').addEventListener('click', async () => {
+    const cur = personOpen;
+    if (!cur || !confirm(`Block ${personName(cur.person)}? You stop being friends and they cannot send you requests again.`)) return;
+    await blockPerson(cur.uid).catch(() => {});
+    $('person').close();
+    renderFeed();
+  });
+  $('person-report').addEventListener('click', () => {
+    const cur = personOpen;
+    if (!cur) return;
+    location.href = `mailto:${SUPPORT}?subject=${encodeURIComponent(`Report a friend: ${personName(cur.person)}`)}&body=${encodeURIComponent(`Account id: ${cur.uid}\n\nWhat is wrong:\n`)}`;
+  });
+
   // ------------------------------------------------------------------- item
   document.querySelectorAll('[data-close]').forEach((b) => b.addEventListener('click', () => b.closest('dialog').close()));
   $('item').addEventListener('close', () => { openId = null; });
@@ -895,7 +1371,19 @@ function start() {
     if (product) $('item-product').href = product;
     show($('item-share'), typeof navigator.share === 'function');
     show($('item-sender-label'), !store.get('ib-sender-name', null) && !cleanFirstName((social.name || '').split(' ')[0]));
-    show($('item-toggles'), !!p.asin);
+    show($('item-pick-row'), !!p.asin);
+    show($('item-community-row'), !!p.asin);
+    show($('item-friends-row'), shelf.on);
+    show($('item-toggles'), !!p.asin || shelf.on);
+    const vis = friendsVisibility(p, shelf);
+    $('item-friends').checked = vis.visible;
+    $('item-friends-hint').textContent = {
+      shown: 'Your friends can see it',
+      hidden: 'You hid it from friends',
+      personal: 'Hidden automatically: the name looks personal',
+      new: 'New purchase: hidden until you show it',
+      off: '',
+    }[vis.why];
     $('item-pick').checked = !!p.pick;
     $('item-community').checked = !!p.community;
     $('pick-hint').textContent = social.handle ? `Public at ibought.online/u/#${social.handle}` : 'Set up your page under Account';
@@ -966,6 +1454,18 @@ function start() {
       say($('item-error'), 'Could not update. Check your connection and try again.');
     }
   });
+  $('item-friends').addEventListener('change', async () => {
+    const p = items.get(openId);
+    if (!p) return;
+    const on = $('item-friends').checked;
+    say($('item-error'), '');
+    try {
+      await save(p.id, { friends: on ? 'show' : 'hide' });
+    } catch {
+      $('item-friends').checked = !on;
+      say($('item-error'), 'Could not update. Check your connection and try again.');
+    }
+  });
   $('item-community').addEventListener('change', async () => {
     const p = items.get(openId);
     if (!p || !p.asin) return;
@@ -999,7 +1499,7 @@ function start() {
     const now = Date.now();
     return {
       id: asin, asin, title, image: null, orderDate: orderDate || null, source,
-      note: '', sharedCount: 0, lastSharedAt: null, addedAt: now, updatedAt: now, deleted: false,
+      note: '', sharedCount: 0, lastSharedAt: null, friends: null, addedAt: now, updatedAt: now, deleted: false,
     };
   }
 
@@ -1053,6 +1553,13 @@ function start() {
     if (document.activeElement !== $('sender-name')) $('sender-name').value = store.get('ib-sender-name', null) || '';
     $('sender-name').placeholder = name || 'Your first name';
     $('sender-example').textContent = name || 'Dan';
+    $('shelf-on').checked = shelf.on;
+    $('shelf-hold').checked = shelf.holdNew;
+    if (shelf.on) {
+      const all = [...items.values()];
+      const n = all.filter((p) => friendsVisibility(p, shelf).visible).length;
+      $('shelf-status').textContent = `${n} of ${all.length} visible to ${people.friends.length} friend${people.friends.length === 1 ? '' : 's'}`;
+    } else $('shelf-status').textContent = 'Off: friends see nothing from your list';
     show($('invite-panel'), !!social.shareKey);
     if (social.shareKey) {
       $('invite-code').textContent = inviteCode(social.shareKey);
@@ -1118,13 +1625,14 @@ function start() {
     if (!file) return;
     try {
       await setProfilePhoto(await photoFromFile(file));
+      syncCard().catch(() => {});
       renderMe();
     } catch (err) {
       say($('photo-error'), friendlyAuthError(err));
     }
   });
   $('photo-remove').addEventListener('click', async () => {
-    try { await setProfilePhoto(null); renderMe(); } catch (err) { say($('photo-error'), friendlyAuthError(err)); }
+    try { await setProfilePhoto(null); syncCard().catch(() => {}); renderMe(); } catch (err) { say($('photo-error'), friendlyAuthError(err)); }
   });
 
   $('sender-form').addEventListener('submit', (e) => {
@@ -1137,7 +1645,97 @@ function start() {
       const name = setSenderName(raw);
       say($('sender-notice'), name ? `Friends will see “${name} bought this”.` : 'Use letters only, up to 20.');
     }
+    syncCard().catch(() => {});
     renderMe();
+  });
+
+  $('shelf-on').addEventListener('change', async () => {
+    const on = $('shelf-on').checked;
+    say($('shelf-error'), '');
+    try {
+      await saveShelfSettings({ on });
+      renderMe();
+      if (on) openReview();
+    } catch {
+      $('shelf-on').checked = !on;
+      say($('shelf-error'), 'Could not update. Check your connection and try again.');
+    }
+  });
+  $('shelf-hold').addEventListener('change', async () => {
+    const holdNew = $('shelf-hold').checked;
+    say($('shelf-error'), '');
+    try {
+      await saveShelfSettings({ holdNew });
+      renderMe();
+    } catch {
+      $('shelf-hold').checked = !holdNew;
+      say($('shelf-error'), 'Could not update. Check your connection and try again.');
+    }
+  });
+
+  // Review what friends see: every item with a Show / Hide button.
+  let reviewFilter = 'all';
+  const REVIEW_MAX = 300;
+  const WHY_TEXT = {
+    personal: 'Hidden: the name looks personal',
+    new: 'Hidden: new, not checked yet',
+    hidden: 'Hidden by you',
+    shown: 'Friends see it',
+    off: 'Sharing is off',
+  };
+  // While sharing is off, show what friends WOULD see once it is on.
+  const asIfOn = () => (shelf.on ? shelf : { ...shelf, on: true });
+  function reviewList() {
+    const q = $('review-search').value.trim().toLowerCase();
+    let list = sortedList().map((p) => ({ p, v: friendsVisibility(p, asIfOn()) }));
+    if (reviewFilter === 'visible') list = list.filter((x) => x.v.visible);
+    if (reviewFilter === 'hidden') list = list.filter((x) => !x.v.visible);
+    if (q) list = list.filter((x) => x.p.title.toLowerCase().includes(q));
+    return list;
+  }
+  function renderReview() {
+    const all = sortedList();
+    const shown = all.filter((p) => friendsVisibility(p, asIfOn()).visible).length;
+    $('review-summary').textContent = `${shelf.on ? '' : 'Sharing is off. Once it is on: '}${shown} of ${all.length} purchases visible to friends, ${all.length - shown} hidden.`;
+    $('review-chips').replaceChildren(...[['all', 'All'], ['visible', 'Visible'], ['hidden', 'Hidden']].map(([key, label]) => {
+      const c = el('button', `chip${reviewFilter === key ? ' on' : ''}`, label);
+      c.addEventListener('click', () => { reviewFilter = key; renderReview(); });
+      return c;
+    }));
+    const list = reviewList();
+    $('review-rows').replaceChildren(...list.slice(0, REVIEW_MAX).map(({ p, v }) => {
+      const row = el('div', 'row');
+      const thumb = p.image ? el('img', 'thumb') : el('div', 'thumb blank', '□');
+      if (p.image) { thumb.src = p.image; thumb.alt = ''; thumb.loading = 'lazy'; }
+      const body = el('div', 'row-text');
+      body.append(el('b', null, p.title), el('small', 'why', WHY_TEXT[v.why]));
+      const btn = el('button', `vis-btn${v.visible ? ' shown' : ''}`, v.visible ? 'Hide' : 'Show');
+      btn.addEventListener('click', async () => {
+        btn.disabled = true;
+        await save(p.id, { friends: v.visible ? 'hide' : 'show' }).catch(() => { btn.disabled = false; });
+      });
+      row.append(thumb, body, btn);
+      return row;
+    }));
+    say($('review-more'), list.length > REVIEW_MAX
+      ? `Showing ${REVIEW_MAX} of ${list.length}. Search to find the rest; the Hide all and Show all buttons apply to all ${list.length}.`
+      : '');
+  }
+  function openReview() {
+    reviewFilter = 'all';
+    $('review-search').value = '';
+    renderReview();
+    $('review').showModal();
+  }
+  $('review-open').addEventListener('click', openReview);
+  $('review-search').addEventListener('input', renderReview);
+  $('review-hide-all').addEventListener('click', async () => {
+    const ids = reviewList().filter((x) => x.v.visible).map((x) => x.p.id);
+    if (ids.length && confirm(`Hide ${ids.length} purchase${ids.length === 1 ? '' : 's'} from friends?`)) await setFriendsMany(ids, 'hide').catch(() => {});
+  });
+  $('review-show-all').addEventListener('click', async () => {
+    const ids = reviewList().filter((x) => !x.v.visible).map((x) => x.p.id);
+    if (ids.length && confirm(`Show ${ids.length} purchase${ids.length === 1 ? '' : 's'} to friends? This includes any whose names look personal.`)) await setFriendsMany(ids, 'show').catch(() => {});
   });
 
   const inviteMessage = () => `I use iBought to send friends the exact things I buy. Join me: ${inviteUrl(social.shareKey)}`;
@@ -1180,6 +1778,8 @@ function start() {
       else await reauthenticateWithPopup(user, new GoogleAuthProvider());
       if (unsubscribe) { unsubscribe(); unsubscribe = null; }
       const uid = user.uid;
+      // Friends both ways, requests, card, friend code, and what friends could see.
+      await deletePeopleData(uid).catch(() => {});
       // Public page and the records that carry this account's share key.
       if (social.handle) await deleteDoc(doc(db, 'profiles', social.handle)).catch(() => {});
       await deleteDoc(doc(db, 'joins', uid)).catch(() => {});

@@ -12,7 +12,7 @@ if (!fs.existsSync(appRepo)) {
 }
 const ts = require(path.join(appRepo, 'node_modules', 'typescript'));
 
-for (const name of ['amazon', 'csv', 'temu', 'badges']) {
+for (const name of ['amazon', 'csv', 'temu', 'badges', 'privacy']) {
   const src = fs.readFileSync(path.join(appRepo, 'utils', name + '.ts'), 'utf8');
   let out = ts.transpileModule(src, {
     compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2020 },

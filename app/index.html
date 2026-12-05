@@ -11,7 +11,7 @@
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
 <link rel="manifest" href="/app/manifest.webmanifest">
 <link rel="stylesheet" href="/style.css">
-<link rel="stylesheet" href="/app/app.css?v=2">
+<link rel="stylesheet" href="/app/app.css?v=3">
 </head>
 <body>
 <header class="site">
@@ -105,8 +105,36 @@
       <button class="tab" data-feed="community" role="tab">Community</button>
     </div>
     <div id="feed-friends">
+      <div class="panel">
+        <p class="label">Your friend code</p>
+        <p class="code" id="my-code">…</p>
+        <p class="muted small">Friends add you with this code. You both have to say yes before either of you sees the other’s purchases, and you choose what they see under Account.</p>
+        <div class="actions two">
+          <button class="btn ghost" id="code-share">Share my code</button>
+          <button class="btn ghost" id="code-copy">Copy my code</button>
+        </div>
+        <form id="request-form" class="inline-form">
+          <input id="request-input" type="text" placeholder="Friend’s code, like ABCDE-FGHIJ" autocomplete="off" autocapitalize="characters" maxlength="60" data-1p-ignore data-lpignore="true">
+          <button class="btn small" type="submit">Add friend</button>
+        </form>
+        <p class="msg error" id="request-error" hidden></p>
+        <p class="msg ok" id="request-notice" hidden></p>
+      </div>
+      <div id="incoming-box" hidden>
+        <p class="label">Friend requests</p>
+        <div id="incoming" class="people"></div>
+      </div>
+      <div id="outgoing-box" hidden>
+        <p class="label">Waiting for a yes</p>
+        <div id="outgoing" class="people"></div>
+      </div>
+      <div id="people-box" hidden>
+        <p class="label">Friends</p>
+        <div id="people" class="friend-chips"></div>
+      </div>
+      <p class="label">Follow a picks page</p>
       <form id="friend-form" class="inline-form">
-        <input id="friend-input" type="text" placeholder="Friend’s picks link or name" autocomplete="off" autocapitalize="none" data-1p-ignore data-lpignore="true">
+        <input id="friend-input" type="text" placeholder="Picks link or name" autocomplete="off" autocapitalize="none" data-1p-ignore data-lpignore="true">
         <button class="btn small" type="submit">Follow</button>
       </form>
       <p class="msg error" id="friend-error" hidden></p>
@@ -130,7 +158,7 @@
         <div>
           <p class="label">Signed in as</p>
           <p id="me-email"></p>
-          <p class="muted small">Your photo is shown only on your picks page, if you set one up.</p>
+          <p class="muted small">Your photo is shown on your picks page, if you set one up, and to your friends and people you send a friend request to.</p>
           <button class="link nomargin" id="photo-remove" hidden>Remove photo</button>
         </div>
       </div>
@@ -146,6 +174,17 @@
         <button class="btn small" type="submit">Save</button>
       </form>
       <p class="msg ok" id="sender-notice" hidden></p>
+    </div>
+
+    <div class="panel" id="shelf-panel">
+      <p class="label">Friends can see my purchases</p>
+      <p class="muted small">Off until you turn it on. Then friends you said yes to can see your purchases, except the ones you hide. Names that look personal (health, intimate and similar) are hidden automatically; you can show them one by one. Your notes go along; share counts, picks and your email never do.</p>
+      <div class="toggles">
+        <label class="switch-row"><span><b>Friends can see my purchases</b><small id="shelf-status"></small></span><input type="checkbox" id="shelf-on" role="switch"></label>
+      </div>
+      <label class="check"><input id="shelf-hold" type="checkbox"><span>Hide new purchases until I check them</span></label>
+      <button class="btn ghost" id="review-open" type="button">Review what friends see</button>
+      <p class="msg error" id="shelf-error" hidden></p>
     </div>
 
     <div class="panel" id="invite-panel" hidden>
@@ -209,8 +248,9 @@
   <pre id="item-preview" class="bubble"></pre>
   <label id="item-sender-label" hidden>Your first name, so your friend sees who it’s from (optional)<input id="item-sender" type="text" maxlength="20" autocomplete="given-name" placeholder="Dan"></label>
   <div class="toggles" id="item-toggles">
-    <label class="switch-row"><span><b>Show on my picks page</b><small id="pick-hint"></small></span><input type="checkbox" id="item-pick" role="switch"></label>
-    <label class="switch-row"><span><b>Share with the community</b><small>Anonymous: everyone sees the product, never your name, photo or note</small></span><input type="checkbox" id="item-community" role="switch"></label>
+    <label class="switch-row" id="item-pick-row"><span><b>Show on my picks page</b><small id="pick-hint"></small></span><input type="checkbox" id="item-pick" role="switch"></label>
+    <label class="switch-row" id="item-friends-row" hidden><span><b>Friends can see this</b><small id="item-friends-hint"></small></span><input type="checkbox" id="item-friends" role="switch"></label>
+    <label class="switch-row" id="item-community-row"><span><b>Share with the community</b><small>Anonymous: everyone sees the product, never your name, photo or note</small></span><input type="checkbox" id="item-community" role="switch"></label>
   </div>
   <div class="actions">
     <button class="btn" id="item-share" hidden>Share</button>
@@ -247,6 +287,31 @@
   <p class="msg ok" id="add-notice" hidden></p>
 </dialog>
 
+<!-- Review what friends see -->
+<dialog id="review">
+  <div class="dialog-head"><button class="link" data-close>Close</button></div>
+  <h2>What friends see</h2>
+  <p class="muted small" id="review-summary"></p>
+  <input id="review-search" type="search" placeholder="Search your purchases" autocomplete="off" data-1p-ignore data-lpignore="true">
+  <div class="chips" id="review-chips"></div>
+  <div class="actions two">
+    <button class="btn ghost" id="review-hide-all">Hide all shown here</button>
+    <button class="btn ghost" id="review-show-all">Show all shown here</button>
+  </div>
+  <div id="review-rows" class="rows single"></div>
+  <p class="muted small" id="review-more" hidden></p>
+</dialog>
+
+<!-- A friend (mutual) -->
+<dialog id="person">
+  <div class="dialog-head"><button class="link" data-close>Close</button><span><button class="link" id="person-report">Report</button><button class="link danger" id="person-block">Block</button><button class="link danger" id="person-remove">Remove friend</button></span></div>
+  <div class="friend-head"><span id="person-avatar" class="avatar big"></span><div><h2 id="person-name"></h2><p class="muted small" id="person-sub">Purchases they share with friends</p></div></div>
+  <input id="person-search" type="search" placeholder="Search what they bought" autocomplete="off" data-1p-ignore data-lpignore="true">
+  <div id="person-rows" class="rows single"></div>
+  <p class="muted center" id="person-empty" hidden></p>
+  <button class="btn ghost" id="person-more" hidden>Load more</button>
+</dialog>
+
 <!-- Badges -->
 <dialog id="badges">
   <div class="dialog-head"><button class="link" data-close>Close</button></div>
@@ -269,6 +334,6 @@
   </div>
 </footer>
 
-<script type="module" src="/app/app.js?v=2"></script>
+<script type="module" src="/app/app.js?v=3"></script>
 </body>
 </html>
