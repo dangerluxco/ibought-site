@@ -61,7 +61,7 @@ import {
   withoutAmazonName,
 } from './generated/amazon.js';
 import { computeBadges, nextBadge, remaining } from './generated/badges.js';
-import { parseOrderHistoryCsv } from './generated/csv.js';
+import { readOrderFile } from './generated/orderFile.js';
 import { temuProductUrl, temuShareUrl } from './generated/temu.js';
 import { SHELF_OFF, friendsVisibility, shelfDocId, shelfItem, shelfSig } from './generated/privacy.js';
 import { commentBlocked } from './generated/commentFilter.js';
@@ -1953,7 +1953,7 @@ function start() {
     say($('add-error'), ''); say($('add-notice'), '');
     const file = $('add-file').files[0];
     if (!file) return;
-    const { items: parsed, error } = parseOrderHistoryCsv(await file.text());
+    const { items: parsed, error } = readOrderFile(new Uint8Array(await file.arrayBuffer()));
     $('add-file').value = '';
     if (error) return say($('add-error'), error);
     const fresh = parsed.filter((it) => !items.has(it.asin));

@@ -6,6 +6,7 @@
     "build": "node scripts/sync-lib.js && esbuild src/app.js --bundle --format=esm --target=es2020 --minify --outfile=app/app.js"
   },
   "dependencies": {
+    "fflate": "^0.8.4",
     "firebase": "12.17.1"
   },
   "devDependencies": {
